@@ -433,7 +433,7 @@ The client your `create_client` returns receives `command` and `args` in `client
 
 #### The public ACP client: `agent.acp_client.ACPClient`
 
-For an agent CLI that speaks the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, return an `ACPClient` (or a subclass) from `create_client` instead of writing your own shim. It is an OpenAI-client facade (`client.chat.completions.create(...)`, streaming included) that starts one short-lived ACP session per request, applies the requested model over ACP (`session/set_config_option`, else `session/set_model`), then the requested reasoning effort through the agent's `thought_level` config option when it advertises one (clamped to the nearest weaker level it offers), applies the ACP session mode returned by `session_mode()` through the advertised `mode` config option (else `session/set_mode`), forwards Hermes' tools as a prompt-level bridge, answers `fs/read_text_file` / `fs/write_text_file` inside the session cwd with Hermes' file-safety rules, cancels permission requests unless a subclass overrides `permission_response`, and lists the session's models with `list_models(timeout_seconds=...)`. It already declares both `HERMES_SKIP_*` attributes.
+For an agent CLI that speaks the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, return an `ACPClient` (or a subclass) from `create_client` instead of writing your own shim. It is an OpenAI-client facade (`client.chat.completions.create(...)`, streaming included) that starts one short-lived ACP session per request, applies the requested model over ACP (`session/set_config_option`, else `session/set_model`), then the requested reasoning effort through the agent's `thought_level` config option when it advertises one (clamped to the nearest weaker level it offers), applies the ACP session mode returned by `session_mode()` through the advertised `mode` config option (else `session/set_mode`), forwards Hermes' tools as a prompt-level bridge, answers `fs/read_text_file` / `fs/write_text_file` inside the session cwd with Hermes' file-safety rules, cancels permission requests by default (`permission_response` selects an offered `allow_once` option only when `permission_env_var` names an env var set to `allow-once`), and lists the session's models with `list_models(timeout_seconds=...)`. It already declares both `HERMES_SKIP_*` attributes.
 
 Each completion reports the last positive integer `used` from its ACP `usage_update` as `usage.prompt_tokens` and `total_tokens` (output and cached tokens remain zero, and `size` is not used); streaming responses carry this usage on the trailing chunk.
 
@@ -445,6 +445,7 @@ class MyAgentClient(ACPClient):
     default_args = ("--acp",)
     command_env_vars = ("MYAGENT_ACP_COMMAND",)
     args_env_var = "MYAGENT_ACP_ARGS"
+    permission_env_var = "MYAGENT_ACP_PERMISSION"  # optional: "allow-once" answers allow_once requests
     marker_base_url = "acp://myagent"
     placeholder_model = "myagent-acp"      # "session default": never sent as a model selection
     label = "MyAgent ACP"                  # product name in errors and logs
