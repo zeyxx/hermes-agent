@@ -293,7 +293,7 @@ meaning says otherwise.
 | `prepare_messages()` | Message preprocessing after codex sanitization, before the developer-role swap | pass-through |
 | `build_extra_body()` | Provider-specific `extra_body` fields | `{}` |
 | `default_reasoning_config()` | Reasoning config sent when `agent.reasoning_effort` is unset | `None` |
-| `build_api_kwargs_extras()` | `(extra_body_additions, top_level_kwargs)` split | `({}, {})` |
+| `build_api_kwargs_extras()` | `(extra_body_additions, top_level_kwargs)` split | `({}, {})`; an `external_process` profile returns the user's effort as top-level `reasoning_effort` |
 | `build_client_kwargs_extras()` | OpenAI-client kwargs defaults (explicit settings win; no I/O) | `{}` |
 | `default_vision_model()` | Provider's default vision model id | `None` |
 | `get_model_context_length()` | Provider-qualified context bound; explicit user overrides win | `None` |
@@ -430,7 +430,9 @@ The client your `create_client` returns receives `command` and `args` in `client
 
 #### The public ACP client: `agent.acp_client.ACPClient`
 
-For an agent CLI that speaks the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, return an `ACPClient` (or a subclass) from `create_client` instead of writing your own shim. It is an OpenAI-client facade (`client.chat.completions.create(...)`, streaming included) that starts one short-lived ACP session per request, applies the requested model over ACP (`session/set_config_option`, else `session/set_model`), forwards Hermes' tools as a prompt-level bridge, answers `fs/read_text_file` / `fs/write_text_file` inside the session cwd with Hermes' file-safety rules, cancels permission requests, and lists the session's models with `list_models(timeout_seconds=...)`. It already declares both `HERMES_SKIP_*` attributes.
+For an agent CLI that speaks the [Agent Client Protocol](https://agentclientprotocol.com) on stdio, return an `ACPClient` (or a subclass) from `create_client` instead of writing your own shim. It is an OpenAI-client facade (`client.chat.completions.create(...)`, streaming included) that starts one short-lived ACP session per request, applies the requested model over ACP (`session/set_config_option`, else `session/set_model`), then the requested reasoning effort through the agent's `thought_level` config option when it advertises one (clamped to the nearest weaker level it offers), forwards Hermes' tools as a prompt-level bridge, answers `fs/read_text_file` / `fs/write_text_file` inside the session cwd with Hermes' file-safety rules, cancels permission requests unless a subclass overrides `permission_response`, and lists the session's models with `list_models(timeout_seconds=...)`. It already declares both `HERMES_SKIP_*` attributes.
+
+Each completion reports the last positive integer `used` from its ACP `usage_update` as `usage.prompt_tokens` and `total_tokens` (output and cached tokens remain zero, and `size` is not used); streaming responses carry this usage on the trailing chunk.
 
 ```python
 from agent.acp_client import ACPClient
@@ -449,6 +451,9 @@ class MyAgentClient(ACPClient):
         return False
 
     def early_exit_error(self, stderr_text):  # optional: friendlier error for a known crash banner
+        return None
+
+    def permission_response(self, params):  # optional: answer session/request_permission; default cancels
         return None
 
 class MyAgentProfile(ProviderProfile):
