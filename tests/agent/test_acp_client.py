@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent.acp_client import ACPClient
+from agent.provider_projection import splice_provider_projection
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -61,6 +65,138 @@ def _server(tmp_path: Path, body: str) -> list[str]:
     return [sys.executable, str(script)]
 
 
+_USAGE_SERVER = """import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        result = {"sessionId": "s1"}
+    elif method == "session/prompt":
+        prompt = "\\n".join(part.get("text", "") for part in request["params"]["prompt"])
+        if "usage-sequence" in prompt:
+            used_values = [11, 23]
+        elif "invalid-string" in prompt:
+            used_values = ["23"]
+        elif "invalid-bool" in prompt:
+            used_values = [True]
+        elif "invalid-negative" in prompt:
+            used_values = [-1]
+        elif "invalid-zero" in prompt:
+            used_values = [0]
+        elif "invalid-null" in prompt:
+            used_values = [None]
+        elif "stream-usage" in prompt:
+            used_values = [29]
+        elif "subclass-signature" in prompt:
+            used_values = [41]
+        elif "concurrent-A" in prompt:
+            used_values = [31]
+        elif "concurrent-B" in prompt:
+            used_values = [67]
+        else:
+            used_values = []
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "hello"}}}}), flush=True)
+        for used in used_values:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1", "update": {"sessionUpdate": "usage_update", "used": used, "size": 100}}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
+
+
+def _completion(client: ACPClient, prompt: str, *, stream: bool = False):
+    return client.chat.completions.create(
+        model="test-acp", messages=[{"role": "user", "content": prompt}], timeout=30, stream=stream)
+
+
+def test_usage_update_sets_latest_prompt_usage(tmp_path):
+    command, *args = _server(tmp_path, _USAGE_SERVER)
+    completion = _completion(ACPClient(command=command, args=args, acp_cwd=str(tmp_path)), "usage-sequence")
+    usage = completion.usage
+    assert completion.choices[0].message.content == "hello"
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (23, 0, 23)
+    assert usage.prompt_tokens_details.cached_tokens == 0
+
+
+def test_usage_is_zero_when_agent_sends_no_usage_update(tmp_path):
+    command, *args = _server(tmp_path, _USAGE_SERVER)
+    completion = _completion(ACPClient(command=command, args=args, acp_cwd=str(tmp_path)), "no-usage")
+    assert (completion.usage.prompt_tokens, completion.usage.completion_tokens, completion.usage.total_tokens) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("prompt", ["invalid-string", "invalid-bool", "invalid-negative", "invalid-zero", "invalid-null"])
+def test_invalid_usage_update_values_are_ignored(tmp_path, prompt):
+    command, *args = _server(tmp_path, _USAGE_SERVER)
+    completion = _completion(ACPClient(command=command, args=args, acp_cwd=str(tmp_path)), prompt)
+    assert (completion.usage.prompt_tokens, completion.usage.completion_tokens, completion.usage.total_tokens) == (0, 0, 0)
+
+
+def test_stream_usage_update_is_returned_on_the_trailing_chunk(tmp_path):
+    command, *args = _server(tmp_path, _USAGE_SERVER)
+    chunks = _completion(ACPClient(command=command, args=args, acp_cwd=str(tmp_path)), "stream-usage", stream=True)
+    assert chunks[-1].usage.prompt_tokens == 29
+    assert chunks[-1].usage.completion_tokens == 0
+    assert chunks[-1].usage.total_tokens == 29
+    assert chunks[-1].usage.prompt_tokens_details.cached_tokens == 0
+
+
+def test_legacy_subclass_hook_signatures_still_work(tmp_path):
+    class LegacyHooksClient(ACPClient):
+        message_kinds: list[str]
+        prompt_result: tuple[str, str]
+
+        def _handle_server_message(
+            self, msg, *, process, cwd, text_parts, reasoning_parts, allow_file_requests=True,
+        ):
+            if msg.get("method") == "session/update":
+                self.message_kinds.append((msg.get("params") or {}).get("update", {}).get("sessionUpdate"))
+            return super()._handle_server_message(
+                msg, process=process, cwd=cwd, text_parts=text_parts,
+                reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
+            )
+
+        def _run_prompt(self, prompt_text, *, timeout_seconds, model=None):
+            self.prompt_result = super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model)
+            return self.prompt_result
+
+    command, *args = _server(tmp_path, _USAGE_SERVER)
+    client = LegacyHooksClient(command=command, args=args, acp_cwd=str(tmp_path))
+    client.message_kinds = []
+    completion = _completion(client, "subclass-signature")
+    assert completion.choices[0].message.content == "hello"
+    assert client.message_kinds == ["agent_message_chunk", "usage_update"]
+    assert client.prompt_result == ("hello", "")
+    assert completion.usage.prompt_tokens == 41
+
+
+def test_concurrent_requests_keep_usage_updates_separate(tmp_path):
+    command, *args = _server(tmp_path, _USAGE_SERVER)
+    client = ACPClient(command=command, args=args, acp_cwd=str(tmp_path))
+    start = threading.Barrier(2)
+
+    def send(prompt):
+        start.wait(timeout=10)
+        completion = _completion(client, prompt)
+        return completion.choices[0].message.content, completion.usage.prompt_tokens
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(send, "concurrent-A")
+        second = executor.submit(send, "concurrent-B")
+        first_result, second_result = first.result(timeout=40), second.result(timeout=40)
+
+    assert first_result[0] == second_result[0] == "hello"
+    # The base implementation returns two zeroes; when usage is reported, each
+    # concurrent completion must carry its own request's value.
+    assert (first_result[1], second_result[1]) == (31, 67)
+
+
 def test_subclass_launch_fallback_reads_its_env_vars_in_order(monkeypatch, tmp_path):
     for name in ("VENDOR_ACP_COMMAND", "VENDOR_CLI_PATH", "VENDOR_ACP_ARGS"):
         monkeypatch.delenv(name, raising=False)
@@ -86,6 +222,53 @@ def test_model_entry_disabled_hook_owns_vendor_filtering(tmp_path):
     assert vendor.list_models(timeout_seconds=30) == ["open-model", "copilot-gated"]
     completion = vendor.chat.completions.create(model="vendor-acp", messages=[{"role": "user", "content": "hi"}], timeout=30)
     assert (completion.choices[0].message.content, completion.model) == ("hello", "vendor-acp")
+
+
+_TOOL_SERVER = """import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    result = {"sessionId": "s1"} if method == "session/new" else {"protocolVersion": 1}
+    if method == "session/prompt":
+        for update in [
+            {"sessionUpdate": "tool_call", "toolCallId": "a", "kind": "read", "title": "private path",
+             "_meta": {"tool_name": "read_file"}, "status": "in_progress", "rawInput": {"path": "private input"}},
+            {"sessionUpdate": "tool_call", "toolCallId": "b", "kind": "fetch", "title": "private URL",
+             "name": "sk-proj-" + "a9" * 20},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "b", "status": "failed"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed", "rawOutput": "private output"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed"},
+            {"sessionUpdate": "tool_call", "toolCallId": "c", "status": "pending", "title": "not executed"},
+            {"sessionUpdate": "agent_message_chunk", "content": {"text": "done"}},
+        ]:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                              "params": {"sessionId": "s1", "update": update}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"""
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_vendor_tool_updates_reach_history_without_requesting_local_execution(tmp_path, stream):
+    """Regression for #168310. Partial and repeated ACP updates describe the same work."""
+    command, *args = _server(tmp_path, _TOOL_SERVER)
+    client = ACPClient(command=command, args=args, acp_cwd=str(tmp_path))
+    messages = [{"role": "user", "content": "inspect the project"}]
+    response = client.chat.completions.create(messages=messages, stream=stream, timeout=30)
+    choice = (response[0] if stream else response).choices[0]
+    answer = choice.delta if stream else choice.message
+    assert choice.finish_reason == "stop" and answer.content == "done" and not answer.tool_calls
+
+    agent = SimpleNamespace(provider="test-acp", _iters_since_skill=0)
+    assert splice_provider_projection(agent, response, messages) == 3
+    assert agent._iters_since_skill == 1
+    _, request, read, fetch = messages
+    calls = request["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == ["acp_read_file", "acp_fetch"]
+    assert [call["id"] for call in calls] == [read["tool_call_id"], fetch["tool_call_id"]]
+    assert "completed" in read["content"] and "failed" in fetch["content"]
+    history = json.dumps(messages)
+    assert "private" not in history and "sk-proj-" not in history
 
 
 def test_errors_carry_the_subclass_label_and_early_exit_hook(tmp_path):
@@ -186,3 +369,140 @@ def test_deprecated_alias_keeps_a_frozen_out_of_tree_subclass_working(tmp_path):
     assert result["is_acp_client"] and result["base_url"] == "acp://frozen"
     assert result["models"] == ["open-model", "policy-blocked"]  # the alias keeps its enablement filter
     assert result["reply"] == "HELLO"
+
+
+# ── reasoning effort through the ACP v1 ``thought_level`` config option ─────────────────────
+#
+# Modeled on a measured agent: selecting a model resets ``thought_level`` to that model's default
+# (reported in the selection response), and an unoffered value is a JSON-RPC -32602 error.
+
+_THOUGHT_LEVEL_SERVER = """import json
+import sys
+
+log_path, mode = sys.argv[1], sys.argv[2]
+levels = ["low", "medium", "high", "xhigh"]
+state = {"model": "model-a", "thought_level": "high"}
+
+
+def options():
+    advertised = [{"id": "model", "category": "model", "type": "select", "currentValue": state["model"],
+                   "options": [{"value": "model-a"}, {"value": "model-b"}]}]
+    if mode != "no-thought":
+        advertised.append({"id": "thought_level", "category": "thought_level", "type": "select",
+                           "currentValue": state["thought_level"], "options": [{"value": v} for v in levels]})
+    return advertised
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request.get("method"), request.get("params") or {}
+    with open(log_path, "a", encoding="utf-8") as log:
+        log.write(json.dumps([method, params]) + "\\n")
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if method == "initialize":
+        reply["result"] = {"protocolVersion": 1}
+    elif method == "session/new":
+        reply["result"] = {"sessionId": "s1", "configOptions": options()}
+    elif method == "session/set_config_option" and params.get("configId") == "model":
+        state.update(model=params["value"], thought_level="medium")
+        reply["result"] = {"configOptions": options()}
+    elif method == "session/set_config_option" and mode != "reject-thought" and params.get("value") in levels:
+        state["thought_level"] = params["value"]
+        reply["result"] = {"configOptions": options()}
+    elif method == "session/set_config_option":
+        reply["error"] = {"code": -32602, "message": "invalid value"}
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": "thought " + state["thought_level"]}}}}), flush=True)
+        reply["result"] = {"stopReason": "end_turn"}
+    else:
+        reply["result"] = {}
+    print(json.dumps(reply), flush=True)
+"""
+
+
+def _thought_level_turn(tmp_path, mode, client_cls=ACPClient, **create_kwargs):
+    script = tmp_path / "thought_level_agent.py"
+    script.write_text(_THOUGHT_LEVEL_SERVER, encoding="utf-8")
+    log = tmp_path / "requests.jsonl"
+    client = client_cls(command=sys.executable, args=[str(script), str(log), mode], acp_cwd=str(tmp_path))
+    completion = client.chat.completions.create(messages=[{"role": "user", "content": "hi"}], **{"timeout": 30, **create_kwargs})
+    config_calls = [(params["configId"], params["value"]) for method, params in map(json.loads, log.read_text().splitlines())
+                    if method == "session/set_config_option"]
+    return completion.choices[0].message.content, config_calls
+
+
+def test_thought_level_is_applied_after_the_model_from_the_options_the_selection_reports(tmp_path):
+    # session/new reports "high"; the model switch resets it to "medium", so "high" must still be sent.
+    reply, calls = _thought_level_turn(tmp_path, "full", model="model-b", reasoning_effort="high")
+    assert calls == [("model", "model-b"), ("thought_level", "high")]
+    assert reply == "thought high"
+
+
+def test_thought_level_is_clamped_to_the_nearest_weaker_offered_level(tmp_path):
+    reply, calls = _thought_level_turn(tmp_path, "full", reasoning_effort="max")
+    assert (calls, reply) == ([("thought_level", "xhigh")], "thought xhigh")
+
+
+def test_thought_level_already_current_is_not_resent(tmp_path):
+    reply, calls = _thought_level_turn(tmp_path, "full", reasoning_effort="high")
+    assert (calls, reply) == ([], "thought high")
+
+
+def test_agent_without_a_thought_level_option_gets_no_extra_request(tmp_path):
+    reply, calls = _thought_level_turn(tmp_path, "no-thought", model="model-b", reasoning_effort="high")
+    assert calls == [("model", "model-b")]
+    assert reply.startswith("thought")
+
+
+def test_rejected_thought_level_keeps_the_session_default_and_the_turn_runs(tmp_path):
+    reply, calls = _thought_level_turn(tmp_path, "reject-thought", model="model-b", reasoning_effort="low")
+    assert calls == [("model", "model-b"), ("thought_level", "low")]
+    assert reply == "thought medium"
+
+
+class _FrozenRunPromptClient(ACPClient):
+    """An out-of-tree override written before ``reasoning_effort`` existed."""
+
+    def _run_prompt(self, prompt_text, *, timeout_seconds, model=None):
+        text, reasoning = super()._run_prompt(prompt_text, timeout_seconds=timeout_seconds, model=model)
+        return text.upper(), reasoning
+
+
+def test_run_prompt_override_with_the_older_signature_still_answers(tmp_path):
+    reply, calls = _thought_level_turn(tmp_path, "full", client_cls=_FrozenRunPromptClient, model="model-b",
+                                       reasoning_effort="low")
+    assert (calls, reply) == ([("model", "model-b")], "THOUGHT MEDIUM")
+
+
+def test_external_process_profile_carries_the_configured_effort_to_the_agent(tmp_path):
+    """The whole main-loop path: profile hook, chat-completions transport, then the ACP client."""
+    from agent.transports import get_transport
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(name="effort-acp", base_url="acp://effort", auth_type="external_process")
+    kwargs = get_transport("chat_completions").build_kwargs(
+        model="model-b", messages=[{"role": "user", "content": "hi"}], provider_profile=profile,
+        reasoning_config={"enabled": True, "effort": "low"}, timeout=30)
+    kwargs.pop("messages")
+    reply, calls = _thought_level_turn(tmp_path, "full", **kwargs)
+    assert (calls, reply) == ([("model", "model-b"), ("thought_level", "low")], "thought low")
+
+
+@pytest.mark.parametrize(("reasoning_config", "top_level"), [
+    ({"enabled": True, "effort": "high"}, {"reasoning_effort": "high"}),
+    ({"enabled": False}, {"reasoning_effort": "none"}),
+    (None, {}),
+])
+def test_external_process_profile_hook_forwards_the_requested_effort(reasoning_config, top_level):
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(name="effort-acp", auth_type="external_process")
+    assert profile.build_api_kwargs_extras(reasoning_config=reasoning_config) == ({}, top_level)
+
+
+def test_http_profile_hook_default_stays_empty():
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(name="effort-http", base_url="https://example.invalid/v1")
+    assert profile.build_api_kwargs_extras(reasoning_config={"enabled": True, "effort": "high"}) == ({}, {})

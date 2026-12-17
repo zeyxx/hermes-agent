@@ -8,14 +8,15 @@ collects text chunks, and returns the minimal OpenAI-client shape.
 Subclasses customise the launch defaults and vendor quirks through class attributes
 (``default_command``, ``default_args``, ``command_env_vars``, ``args_env_var``,
 ``marker_base_url``, ``placeholder_model``, ``label``, ``missing_command_hint``,
-``unsupported_transport_hint``) and two hooks (:meth:`ACPClient.model_entry_disabled`,
-:meth:`ACPClient.early_exit_error`).
+``unsupported_transport_hint``) and three hooks (:meth:`ACPClient.model_entry_disabled`,
+:meth:`ACPClient.early_exit_error`, :meth:`ACPClient.permission_response`).
 """
 
 from __future__ import annotations
 
 import contextlib
 import errno
+import inspect
 import json
 import logging
 import os
@@ -28,9 +29,12 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any, cast
+from uuid import uuid4
 
 from agent.acp_openai_bridge import (
     completion_to_stream_chunks as _completion_to_stream_chunks,
@@ -39,10 +43,13 @@ from agent.acp_openai_bridge import (
 )
 from agent.file_safety import (
     get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_write_approval_required)
+from agent.reasoning_effort import clamp_effort
 from agent.redact import redact_sensitive_text
 from agent.runtime_cwd import resolve_agent_cwd
 
 logger = logging.getLogger(__name__)
+# Per-request context keeps usage isolated without changing subclass hook signatures.
+_REQUEST_USAGE: ContextVar[list[int] | None] = ContextVar("acp_request_usage", default=None)
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 # ACP JSON-RPC error code meaning "authentication required" (the agent CLI is not signed in).
 _ACP_AUTH_REQUIRED = -32000
@@ -141,6 +148,19 @@ def _send_line(process: subprocess.Popen, stdin: IO[str], message: dict[str, Any
             raise
 
 
+def _record_usage_update(msg: dict[str, Any]) -> None:
+    if msg.get("method") != "session/update":
+        return
+    params = msg.get("params")
+    update = params.get("update") if isinstance(params, dict) else None
+    if not isinstance(update, dict) or update.get("sessionUpdate") != "usage_update":
+        return
+    used = update.get("used")
+    usage_sink = _REQUEST_USAGE.get()
+    if usage_sink is not None and isinstance(used, int) and not isinstance(used, bool) and used > 0:
+        usage_sink[:] = [used]
+
+
 def _never_disabled(entry: dict[str, Any]) -> bool:
     return False
 
@@ -160,9 +180,13 @@ def _enabled_id_list(entries: Any, key: str, disabled: Callable[[dict[str, Any]]
     return result
 
 
-def _model_config_option(session: dict[str, Any]) -> dict[str, Any] | None:
+def _config_option(session: dict[str, Any], category: str) -> dict[str, Any] | None:
     return next((option for option in (session.get("configOptions") or []) if isinstance(option, dict)
-                 and "model" in (option.get("category"), option.get("id"))), None)
+                 and category in (option.get("category"), option.get("id"))), None)
+
+
+def _model_config_option(session: dict[str, Any]) -> dict[str, Any] | None:
+    return _config_option(session, "model")
 
 
 def _session_model_ids(session: dict[str, Any], disabled: Callable[[dict[str, Any]], bool] = _never_disabled) -> list[str]:
@@ -196,6 +220,36 @@ def _model_selection_request(
         return "session/set_config_option", {"sessionId": session_id, "configId": str(option.get("id") or "model"), "value": requested_model}
     available = _legacy_session_model_ids(session, disabled)
     return None if available and requested_model not in available else ("session/set_model", {"sessionId": session_id, "modelId": requested_model})
+
+
+def _with_reported_options(session: dict[str, Any], result: Any) -> dict[str, Any]:
+    """``session`` with the ``configOptions`` a ``session/set_config_option`` result reports: changing one
+    option (the model) may reset others (the thought level)."""
+    options = result.get("configOptions") if isinstance(result, dict) else None
+    return {**session, "configOptions": options} if isinstance(options, list) else session
+
+
+def _thought_level_value(option: dict[str, Any], effort: str) -> str | None:
+    """``effort`` clamped onto the levels ``option`` offers (the nearest weaker one), or None when none fits."""
+    values = _enabled_id_list(option.get("options"), "value")
+    level = clamp_effort(effort.strip().lower(), values)
+    return level if level in values else None
+
+
+def _thought_level_request(session: dict[str, Any], effort: str | None) -> tuple[str, dict[str, str]] | None:
+    """ACP request applying Hermes' reasoning ``effort`` through the session's v1 ``thought_level`` config
+    option. None without such an option, when no offered level fits, or when it already holds that level."""
+    session_id = str(session.get("sessionId") or "").strip()
+    option = _config_option(session, "thought_level")
+    level = _thought_level_value(option, effort) if option and effort else None
+    if not session_id or level is None or level == option.get("currentValue"):
+        return None
+    return "session/set_config_option", {"sessionId": session_id, "configId": str(option.get("id") or "thought_level"), "value": level}
+
+
+def _accepts_reasoning_effort(run_prompt: Callable[..., Any]) -> bool:
+    return any(p.kind is p.VAR_KEYWORD or (p.name == "reasoning_effort" and p.kind is not p.POSITIONAL_ONLY)
+               for p in inspect.signature(run_prompt).parameters.values())
 
 
 def _format_messages_as_prompt(
@@ -281,6 +335,66 @@ def _fs_write_text_file(params: dict[str, Any], cwd: str) -> Any:
 _FS_HANDLERS = {"fs/read_text_file": _fs_read_text_file, "fs/write_text_file": _fs_write_text_file}
 
 
+def _tool_label(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", value):
+        return ""
+    return value if redact_sensitive_text(value, force=True) == value else ""
+
+
+@dataclass(frozen=True)
+class _ProviderTool:
+    name: str = ""
+    kind: str = ""
+    status: str = ""
+
+    def updated(self, update: dict[str, Any]) -> _ProviderTool:
+        # Updates are partial. Titles, raw input and output can contain commands or file contents.
+        meta = update.get("_meta")
+        alias = meta.get("tool_name") if isinstance(meta, dict) else None
+        return _ProviderTool(
+            _tool_label(update.get("name")) or _tool_label(alias) or self.name,
+            _tool_label(update.get("kind")) or self.kind,
+            _tool_label(update.get("status")) or self.status,
+        )
+
+
+# Cached clients serve concurrent prompts. Keep the trace request-local without
+# changing the _run_prompt or _handle_server_message signatures used by plugins.
+_prompt_tools: ContextVar[dict[str, _ProviderTool] | None] = ContextVar("acp_prompt_tools", default=None)
+
+
+def _record_provider_tool(msg: dict[str, Any], session_id: str) -> None:
+    tools = _prompt_tools.get()
+    if tools is None or msg.get("method") != "session/update":
+        return
+    params = msg.get("params") or {}
+    update = params.get("update") or {}
+    if params.get("sessionId", session_id) != session_id:
+        return
+    if update.get("sessionUpdate") not in ("tool_call", "tool_call_update"):
+        return
+    call_id = update.get("toolCallId")
+    if isinstance(call_id, str) and call_id:
+        tools[call_id] = tools.get(call_id, _ProviderTool()).updated(update)
+
+
+def _project_provider_tools(completion: SimpleNamespace, tools: dict[str, _ProviderTool]) -> None:
+    """One provider prompt is one observed round. Only terminal calls have a result to replay."""
+    calls, results = [], []
+    for tool in tools.values():
+        if tool.status not in ("completed", "failed"):
+            continue
+        # Vendor IDs are session-local and can repeat in the very next prompt.
+        call_id = f"acp_{uuid4().hex}"
+        name = f"acp_{tool.name or tool.kind or 'tool'}"
+        calls.append({"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}})
+        results.append({"role": "tool", "tool_call_id": call_id, "name": name,
+                        "content": json.dumps({"provider_tool": name, "kind": tool.kind, "status": tool.status})})
+    if calls:
+        completion.hermes_projected_messages = [{"role": "assistant", "content": None, "tool_calls": calls}, *results]
+        completion.hermes_provider_tool_iterations = 1
+
+
 class ACPClient:
     """Minimal OpenAI-client-compatible facade over one ACP agent CLI spoken to on stdio.
 
@@ -320,6 +434,17 @@ class ACPClient:
 
     def early_exit_error(self, stderr_text: str) -> str | None:
         """Error message for a CLI that exited before answering, or None for the generic one."""
+        return None
+
+    def permission_response(self, params: dict[str, Any]) -> dict[str, Any] | None:
+        """ACP permission outcome for an agent's ``session/request_permission``, or None to cancel.
+
+        Return an ACP ``RequestPermissionOutcome`` such as ``{"outcome": "selected",
+        "optionId": "<offered id>"}`` or ``{"outcome": "cancelled"}``. ``params`` is the raw
+        request (``toolCall``, ``options``, ...). The default cancels every request: Hermes
+        has no human approval channel on this path, so subclasses must opt in explicitly.
+        Raising or returning an invalid outcome also cancels (fail closed).
+        """
         return None
 
     def _resolve_command(self) -> str:
@@ -388,10 +513,23 @@ class ACPClient:
 
     def _create_chat_completion(
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: float | None = None,
-        tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
+        tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False,
+        reasoning_effort: str | None = None, **_: Any,
     ) -> Any:
         prompt_text = _format_messages_as_prompt(messages or [], model=model, tools=tools, tool_choice=tool_choice)
-        response_text, reasoning = self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=model)
+        provider_tools: dict[str, _ProviderTool] = {}
+        usage_sink: list[int] = []
+        tools_token = _prompt_tools.set(provider_tools)
+        usage_token = _REQUEST_USAGE.set(usage_sink)
+        try:
+            # Out-of-tree subclasses override _run_prompt with the older signature (plugin compat contract).
+            effort = {"reasoning_effort": reasoning_effort} if reasoning_effort and _accepts_reasoning_effort(self._run_prompt) else {}
+            response_text, reasoning = self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=model, **effort)
+        finally:
+            _prompt_tools.reset(tools_token)
+            _REQUEST_USAGE.reset(usage_token)
+        prompt_tokens = usage_sink[-1] if usage_sink else 0
+        completion_tokens = 0
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
         message = SimpleNamespace(
             content=cleaned_text, tool_calls=tool_calls, reasoning=reasoning or None, reasoning_content=reasoning or None,
@@ -399,9 +537,12 @@ class ACPClient:
         )
         completion = SimpleNamespace(
             choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
-            usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0, total_tokens=0, prompt_tokens_details=SimpleNamespace(cached_tokens=0)),
+            usage=SimpleNamespace(
+                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens, prompt_tokens_details=SimpleNamespace(cached_tokens=0)),
             model=model or self.placeholder_model,
         )
+        _project_provider_tools(completion, provider_tools)
         return _completion_to_stream_chunks(completion) if stream else completion
 
     def _spawn(self) -> subprocess.Popen[str]:
@@ -485,6 +626,9 @@ class ACPClient:
                     if exit_deadline is not None and not stdout_pump.is_alive() and inbox.empty():
                         break
                     continue
+                _record_usage_update(msg)
+                if method == "session/prompt":
+                    _record_provider_tool(msg, params.get("sessionId", ""))
                 if self._handle_server_message(
                     msg, process=proc, cwd=self._acp_cwd, text_parts=text_parts,
                     reasoning_parts=reasoning_parts, allow_file_requests=allow_file_requests,
@@ -517,7 +661,9 @@ class ACPClient:
         with self._session(timeout_seconds, allow_file_requests=False) as (session, _):
             return _session_model_ids(session, self.model_entry_disabled)
 
-    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+    def _run_prompt(
+        self, prompt_text: str, *, timeout_seconds: float, model: str | None = None, reasoning_effort: str | None = None,
+    ) -> tuple[str, str]:
         # No `--model` spawn flag: agent CLIs may validate it (an unknown id aborts the spawn) yet ignore it
         # for the session, so the model is applied over ACP after session/new instead.
         requested_model = str(model or "").strip()
@@ -528,7 +674,7 @@ class ACPClient:
                     selection = _model_selection_request(
                         session, requested_model, placeholder=self.placeholder_model, disabled=self.model_entry_disabled)
                     if selection is not None:
-                        _request(*selection)
+                        session = _with_reported_options(session, _request(*selection))
                     else:
                         logger.warning("%s does not offer model %r; using the session default.", self.label, requested_model)
                 # _request raises RuntimeError/TimeoutError/OSError (broken pipe); vendor ``session/new`` payload
@@ -537,11 +683,27 @@ class ACPClient:
                 except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
                     logger.warning("%s model selection for %r failed; continuing with the session default: %s",
                                    self.label, requested_model, exc)
+            if reasoning_effort:
+                self._apply_thought_level(session, _request, reasoning_effort)
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]}
             _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
             return "".join(text_parts), "".join(reasoning_parts)
+
+    def _apply_thought_level(self, session: dict[str, Any], request: Callable[..., Any], effort: str) -> None:
+        """Select ``effort`` through the session's ``thought_level`` option; any failure keeps the session default."""
+        try:
+            option = _config_option(session, "thought_level")
+            if option is None:
+                logger.debug("%s offers no thought_level option; reasoning effort %r is not applied.", self.label, effort)
+            elif _thought_level_value(option, effort) is None:
+                logger.warning("%s does not offer a thought level for effort %r; using the session default.", self.label, effort)
+            elif (selection := _thought_level_request(session, effort)) is not None:
+                request(*selection)
+        except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
+            logger.warning("%s thought level for effort %r failed; continuing with the session default: %s",
+                           self.label, effort, exc)
 
     def _handle_server_message(
         self, msg: dict[str, Any], *, process: subprocess.Popen[str], cwd: str, text_parts: list[str] | None, reasoning_parts: list[str] | None,
@@ -563,7 +725,27 @@ class ACPClient:
             return True
         message_id = msg.get("id")
         if method == "session/request_permission":
-            response = _jsonrpc_result(message_id, {"outcome": {"outcome": "cancelled"}})
+            params = msg.get("params")
+            call = (params or {}).get("toolCall") if isinstance(params, dict) else None
+            tool = _ProviderTool().updated(call) if isinstance(call, dict) else _ProviderTool()
+            outcome = None
+            try:
+                outcome = self.permission_response(params if isinstance(params, dict) else {})
+            except Exception as exc:
+                logger.warning("%s permission_response failed; cancelling permission request: %s", self.label, exc)
+            valid = (
+                isinstance(outcome, dict)
+                and outcome.get("outcome") in ("selected", "cancelled")
+                and (
+                    outcome.get("outcome") != "selected"
+                    or isinstance(outcome.get("optionId"), str) and outcome["optionId"]
+                )
+            )
+            if not valid:
+                outcome = {"outcome": "cancelled"}
+            if outcome["outcome"] == "cancelled":
+                logger.info("ACP permission request cancelled for %s", tool.name or tool.kind or "unknown tool")
+            response = _jsonrpc_result(message_id, {"outcome": outcome})
         elif method in _FS_HANDLERS:
             if not allow_file_requests:
                 response = _jsonrpc_error(message_id, -32601, "File access is unavailable during model discovery.")
