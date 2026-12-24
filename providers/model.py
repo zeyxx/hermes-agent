@@ -98,16 +98,28 @@ class AcpOptions:
 
     `env` supplies literal, non-secret settings. Use ExternalProcess.keep_env for declared
     values from the serving profile. False `select_model` leaves the CLI on its own model.
-    `timeout` caps a completion, including the ACP handshake, in seconds.
+    `timeout` caps a completion, including the ACP handshake, in seconds. True `mcp_bridge`
+    exposes the request's Hermes tools over a loopback MCP server and disables native ACP tools;
+    `session_meta` is copied into `session/new` with `$mcp_server` expanded to the generated
+    server name, letting a provider declare vendor settings without core knowing the vendor.
     """
 
     env: Mapping[str, str] = field(default_factory=dict)
     select_model: bool = True
     timeout: float | None = None
+    mcp_bridge: bool = False
+    session_meta: Mapping[str, Any] = field(default_factory=dict)
+    bridge_tool_timeout: float = 170.0
 
     def __post_init__(self) -> None:
         if self.timeout is not None and (not math.isfinite(self.timeout) or self.timeout <= 0):
             raise ValueError("An ACP timeout must be finite and positive")
+        if not isinstance(self.mcp_bridge, bool):
+            raise ValueError("ACP mcp_bridge must be a boolean")
+        if not isinstance(self.session_meta, Mapping):
+            raise ValueError("ACP session_meta must be a mapping")
+        if not math.isfinite(self.bridge_tool_timeout) or self.bridge_tool_timeout <= 0:
+            raise ValueError("An ACP bridge tool timeout must be finite and positive")
 
 
 @dataclass(frozen=True, slots=True)

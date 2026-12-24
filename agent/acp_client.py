@@ -27,13 +27,24 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any, cast
 
+from agent.acp_mcp_bridge import (
+    ParkedCall,
+    ParkedMcpServer,
+    expand_session_meta,
+    extract_tool_result_payload,
+    mcp_tools_from_request,
+    prompt_media_blocks,
+    tools_signature,
+)
 from agent.acp_openai_bridge import (
+    build_openai_tool_call as _build_openai_tool_call,
     completion_to_stream_chunks as _completion_to_stream_chunks,
     extract_tool_calls_from_text as _extract_tool_calls_from_text,
     render_tool_bridge_sections as _render_tool_bridge_sections,
@@ -60,11 +71,47 @@ _PROMPT_PREAMBLE = (
     "IMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
     "If no tool is needed, answer normally.",
 )
+_PROMPT_PREAMBLE_BRIDGE = (
+    "You are being used as the active ACP agent backend for Hermes.",
+    "Hermes tools are exposed to you as MCP tools on the MCP server configured for this session.",
+    "Use those MCP tools to take actions; do not emit <tool_call> blocks in your text.",
+    "If no tool is needed, answer normally.",
+)
+# Routing note idea from rhgo1749/hermes-antigravity-acp (MIT, issue #217): native-tool disabling
+# metadata is not enforced by every agy runtime, so steer the model off native tools in addition to
+# keeping the fail-closed tripwire. Zero-tool turns also need the note: a model may otherwise retry
+# a native tool it remembers from earlier conversation.
+_BRIDGE_TOOL_ROUTING_NOTE = (
+    "Tool routing policy: this runtime's built-in/native tools (e.g. run_command, write_file, "
+    "edit_file, read_file, search_web) are disabled by host policy — attempting one aborts the "
+    "turn. Use only the declared MCP bridge tools for every action."
+)
+_BRIDGE_NO_TOOLS_ROUTING_NOTE = (
+    "Tool routing policy: this turn declares no tools at all — the runtime's built-in/native tools "
+    "(e.g. run_command, write_file, edit_file, read_file, search_web) and any MCP tool from earlier "
+    "conversation are unavailable; attempting one aborts the turn immediately. Answer directly from "
+    "the supplied conversation alone."
+)
 _INITIALIZE_PARAMS = {
     "protocolVersion": 1,
     "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
     "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
 }
+_BRIDGE_COLLECT_WINDOW_SECONDS = 0.15
+
+
+def _initialize_params(*, advertise_file_requests: bool) -> dict[str, Any]:
+    """Initialize params for one session; bridge sessions must not advertise the ACP FS bridge."""
+    if advertise_file_requests:
+        return _INITIALIZE_PARAMS
+    return {
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False},
+            "terminal": False,
+        },
+        "clientInfo": _INITIALIZE_PARAMS["clientInfo"],
+    }
 def _acp_supported(command: str, args: list[str], *, env: dict[str, str] | None = None) -> bool | None:
     """Tri-state ``--acp`` probe (a CLI without the flag exits 1 and the parent would wait the
     full child timeout for stdout that never arrives). True = help advertises --acp; False =
@@ -336,12 +383,30 @@ def _runtime_state_section(messages: list[Any]) -> str:
 
 
 def _format_messages_as_prompt(
-    messages: list[dict[str, Any]], model: str | None = None, tools: list[dict[str, Any]] | None = None, tool_choice: Any = None,
+    messages: list[dict[str, Any]], model: str | None = None, tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None, *, bridge_mode: bool = False,
 ) -> str:
     # Deliberately no "requested model" line: the model is applied for real via ACP session/set_model;
     # a prompt-text mention makes a substituted backend model FALSELY self-identify as the requested
-    # one. The whole Hermes toolset is forwarded; the agent's own tools run inside the agent.
-    sections: list[str] = [*_PROMPT_PREAMBLE, *_render_tool_bridge_sections(tools, tool_choice)]
+    # one. In bridge mode the tool schemas travel over MCP instead of the prompt.
+    if bridge_mode:
+        sections: list[str] = [*_PROMPT_PREAMBLE_BRIDGE]
+        choice = tool_choice.strip() if isinstance(tool_choice, str) else ""
+        if choice == "none":
+            sections.append("Hermes tools are disabled for this turn; do not call MCP tools.")
+        elif choice in ("required", "any"):
+            sections.append("At least one Hermes MCP tool call is required for this turn.")
+        elif isinstance(tool_choice, dict):
+            function = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else {}
+            chosen = str(function.get("name") or tool_choice.get("name") or "").strip()
+            if chosen:
+                sections.append(f"Tool choice: only the Hermes MCP tool '{chosen}' is available for this turn.")
+        if mcp_tools_from_request(tools, tool_choice):
+            sections.append(_BRIDGE_TOOL_ROUTING_NOTE)
+        else:
+            sections.append(_BRIDGE_NO_TOOLS_ROUTING_NOTE)
+    else:
+        sections = [*_PROMPT_PREAMBLE, *_render_tool_bridge_sections(tools, tool_choice)]
     state = _runtime_state_section(messages)
     if state:
         sections.append(state)
@@ -555,18 +620,101 @@ def _fs_write_text_file(params: dict[str, Any], cwd: str) -> Any:
 _FS_HANDLERS = {"fs/read_text_file": _fs_read_text_file, "fs/write_text_file": _fs_write_text_file}
 
 
+def _bridge_envelope(frame: dict[str, Any]) -> dict[str, Any] | None:
+    raw_input, args = frame.get("rawInput"), frame.get("args")
+    if isinstance(raw_input, dict) and isinstance(args, dict):
+        return raw_input if raw_input == args else None
+    if raw_input is not None and args is not None and isinstance(raw_input, dict) != isinstance(args, dict):
+        return None
+    return raw_input if isinstance(raw_input, dict) else args if isinstance(args, dict) else None
+
+
+def _bridge_meta_matches(frame: dict[str, Any], server_name: str, tool_names: frozenset[str]) -> bool:
+    meta = frame.get("_meta")
+    if not isinstance(meta, dict) or meta.get("is_mcp_tool_call") is not True:
+        return False
+    mcp = meta.get("mcp")
+    return isinstance(mcp, dict) and mcp.get("server") == server_name and mcp.get("tool") in tool_names
+
+
+def _bridge_legacy_tool_name(frame: dict[str, Any], server_name: str, tool_names: frozenset[str]) -> str | None:
+    """Strict meta-less bridge frame shapes measured on older Antigravity CLI builds."""
+    name = frame.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    if name == "call_mcp_tool":
+        envelope = _bridge_envelope(frame)
+        if not isinstance(envelope, dict):
+            return None
+        server, tool = envelope.get("ServerName"), envelope.get("ToolName")
+        arguments = envelope.get("Arguments")
+        if server != server_name or not isinstance(tool, str) or tool not in tool_names:
+            return None
+        if arguments is not None and not isinstance(arguments, dict):
+            return None
+        return tool
+    prefix = f"mcp_{server_name}_"
+    if name.startswith(prefix) and name[len(prefix):] in tool_names:
+        return name[len(prefix):]
+    return None
+
+
+def _bridge_frame_is_ours(frame: dict[str, Any], bridge: ParkedMcpServer) -> bool:
+    meta = frame.get("_meta")
+    if isinstance(meta, dict) and meta:
+        return _bridge_meta_matches(frame, bridge.server_name, bridge.tool_names)
+    call_id = str(frame.get("toolCallId") or "").strip()
+    if call_id and bridge.is_known_call(call_id):
+        return True
+    return _bridge_legacy_tool_name(frame, bridge.server_name, bridge.tool_names) is not None
+
+
+def _bridge_permission_response(params: dict[str, Any], bridge: ParkedMcpServer) -> dict[str, Any] | None:
+    """Allow only a verified MCP bridge call, and only its offered ``allow_once`` option."""
+    tool_call = params.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return None
+    if not _bridge_frame_is_ours(tool_call, bridge):
+        return None
+    for option in params.get("options") if isinstance(params.get("options"), list) else []:
+        if isinstance(option, dict) and option.get("kind") == "allow_once":
+            option_id = option.get("optionId")
+            if isinstance(option_id, str) and option_id.strip():
+                bridge.note_approved_call(str(tool_call.get("toolCallId") or "").strip())
+                return {"outcome": "selected", "optionId": option_id}
+    return None
+
+
 class _ACPSession:
     """One ACP child process with its initialized JSON-RPC session."""
 
-    def __init__(self, client: ACPClient, timeout_seconds: float, *, allow_file_requests: bool = True) -> None:
+    def __init__(
+        self, client: ACPClient, timeout_seconds: float, *, allow_file_requests: bool = True,
+        bridge_tools: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.client = client
         self.allow_file_requests = allow_file_requests
+        self.bridge: ParkedMcpServer | None = None
+        self.bridge_signature = ""
+        self.agent_capabilities: dict[str, Any] = {}
+        if bridge_tools is not None:
+            self.allow_file_requests = False
+            self.bridge = ParkedMcpServer(bridge_tools, tool_timeout=client._bridge_tool_timeout)
+            self.bridge.start()
+            self.bridge_signature = tools_signature(bridge_tools)
         self._closed = False
         self.idle_timer: threading.Timer | None = None
         self.session: dict[str, Any] = {}
-        proc = client._spawn()
-        self.proc = proc
-        self._stdin = cast(IO[str], proc.stdin)  # _spawn refuses a process without pipes
+        self._write_lock = threading.Lock()
+        try:
+            raw_process = client._spawn()
+        except BaseException:
+            if self.bridge is not None:
+                self.bridge.close()
+                self.bridge = None
+            raise
+        self.proc = raw_process
+        self._stdin = cast(IO[str], raw_process.stdin)  # _spawn refuses a process without pipes
         self._inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         self._stderr_tail: deque[str] = deque(maxlen=40)
 
@@ -575,18 +723,28 @@ class _ACPSession:
                 sink(line)
 
         self._stdout_pump = threading.Thread(
-            target=_pump, args=(proc.stdout, lambda line: self._inbox.put(self._decode(line))), daemon=True)
+            target=_pump, args=(raw_process.stdout, lambda line: self._inbox.put(self._decode(line))), daemon=True)
         self._stdout_pump.start()
         self._stderr_pump = threading.Thread(
-            target=_pump, args=(proc.stderr, lambda line: self._stderr_tail.append(line.rstrip("\n"))), daemon=True)
+            target=_pump, args=(raw_process.stderr, lambda line: self._stderr_tail.append(line.rstrip("\n"))), daemon=True)
         self._stderr_pump.start()
         self._request_ids = iter(range(1, 1 << 62))
         # One budget for the WHOLE first session (initialize + session/new + first prompt):
         # a hung CLI must not get 2x the caller's timeout on the foreground /model path.
         self.deadline = time.monotonic() + timeout_seconds
         try:
-            self.request("initialize", _INITIALIZE_PARAMS)
-            session = self.request("session/new", {"cwd": client._acp_cwd, "mcpServers": []}) or {}
+            initialized = self.request(
+                "initialize", _initialize_params(advertise_file_requests=self.allow_file_requests))
+            if isinstance(initialized, dict) and isinstance(initialized.get("agentCapabilities"), dict):
+                self.agent_capabilities = initialized["agentCapabilities"]
+            session_params: dict[str, Any] = {"cwd": client._acp_cwd, "mcpServers": []}
+            if self.bridge is not None:
+                session_params["mcpServers"] = [self.bridge.acp_mcp_server_config()]
+                if client._session_meta:
+                    meta = expand_session_meta(client._session_meta, self.bridge.server_name)
+                    if meta:
+                        session_params["_meta"] = meta
+            session = self.request("session/new", session_params) or {}
             if not str(session.get("sessionId") or "").strip():
                 raise RuntimeError(f"{client.label} did not return a sessionId.")
             self.session = session
@@ -611,33 +769,60 @@ class _ACPSession:
         timer, self.idle_timer = self.idle_timer, None
         if timer is not None:
             timer.cancel()
+        bridge, self.bridge = self.bridge, None
+        if bridge is not None:
+            bridge.close()
         self.client._release_process(self.proc)
+
+    def cancel_prompt(self) -> None:
+        """Best-effort ACP ``session/cancel`` notification for the current session."""
+        session_id = str(self.session.get("sessionId") or "").strip()
+        if not session_id or not self.alive():
+            return
+        try:
+            with self._write_lock:
+                _send_line(self.proc, self._stdin, {
+                    "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
+        except OSError:
+            pass
 
     def request(self, method: str, params: dict[str, Any], *, text_parts: list[str] | None = None,
                 reasoning_parts: list[str] | None = None) -> Any:
         client = self.client
         proc = self.proc
         request_id = next(self._request_ids)
-        _send_line(proc, self._stdin, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        deadline = self.deadline
+        with self._write_lock:
+            _send_line(proc, self._stdin, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         exit_deadline = None
-        while time.monotonic() < min(deadline, exit_deadline or deadline):
+        while True:
+            now = time.monotonic()
+            limit = min(self.deadline, exit_deadline or self.deadline)
+            if now >= limit:
+                break
             if exit_deadline is None and proc.poll() is not None:
                 # A CLI that replies and exits can be seen dead before the pump queues its
                 # last lines; keep reading what it wrote before calling it an early exit.
                 exit_deadline = time.monotonic() + 1.0
             try:
-                msg = self._inbox.get(timeout=0.1)
+                msg = self._inbox.get(timeout=min(0.1, max(0.01, limit - now)))
             except queue.Empty:
                 # Check the queue only after seeing the pump finish: its last put can land
                 # between this get's timeout and is_alive(), so a dead pump alone is not EOF.
                 if exit_deadline is not None and not self._stdout_pump.is_alive() and self._inbox.empty():
                     break
                 continue
-            if client._handle_server_message(
-                msg, process=proc, cwd=client._acp_cwd, text_parts=text_parts,
-                reasoning_parts=reasoning_parts, allow_file_requests=self.allow_file_requests,
-            ) or msg.get("id") != request_id:
+            if self.bridge is not None:
+                handled = client._handle_server_message(
+                    msg, process=proc, cwd=client._acp_cwd, text_parts=text_parts,
+                    reasoning_parts=reasoning_parts, allow_file_requests=self.allow_file_requests,
+                    bridge=self.bridge,
+                )
+            else:
+                handled = client._handle_server_message(
+                    msg, process=proc, cwd=client._acp_cwd, text_parts=text_parts,
+                    reasoning_parts=reasoning_parts, allow_file_requests=self.allow_file_requests,
+                )
+            if handled or msg.get("id") != request_id:
                 continue
             if "error" in msg:
                 raise RuntimeError(client._request_error(method, msg.get("error") or {}))
@@ -651,6 +836,109 @@ class _ACPSession:
                 raise RuntimeError(vendor_error)
             raise RuntimeError(f"{client.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
         raise TimeoutError(f"Timed out waiting for {client.label} response to {method}.")
+
+
+class _BridgeTurn:
+    """One ACP prompt kept alive across Hermes MCP tool rounds."""
+
+    def __init__(self, client: ACPClient, session: _ACPSession, *, timeout_seconds: float) -> None:
+        self.client = client
+        self.session = session
+        self.session_id = str(session.session.get("sessionId") or "").strip()
+        self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.deferred: list[tuple[str, Any]] = []
+        self.pending_calls: dict[str, ParkedCall] = {}
+        self._pending_lock = threading.Lock()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.fatal_error: str | None = None
+        self.text_parts: list[str] = []
+        self.reasoning_parts: list[str] = []
+        self.worker: threading.Thread | None = None
+        self._aborted = False
+
+    def _on_parked_call(self, call: ParkedCall) -> None:
+        call_id = f"hermes_mcp_{uuid.uuid4().hex}"
+        with self._pending_lock:
+            self.pending_calls[call_id] = call
+        # Hermes may spend real time executing the tool; do not let the ACP prompt request
+        # time out while it is parked on the MCP response.
+        self.session.deadline = max(
+            self.session.deadline, time.monotonic() + self.client._bridge_tool_timeout + 60.0)
+        self.events.put(("tool_call", {
+            "id": call_id, "name": call.name,
+            "arguments": json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":")),
+        }))
+
+    def _on_foreign_tool(self, update: dict[str, Any]) -> None:
+        title = str(update.get("title") or update.get("toolCallId") or "native tool")[:120]
+        name = str(update.get("name") or "").strip()
+        label = f"{name} ({title})" if name and title else (name or title)
+        message = f"ACP agent tried to execute a native tool outside the Hermes MCP bridge: {label}"
+        self.fatal_error = message
+        self.session.cancel_prompt()
+        with self._pending_lock:
+            calls = list(self.pending_calls.values())
+            self.pending_calls.clear()
+        for call in calls:
+            call.fail(message)
+        self.events.put(("fatal", message))
+
+    def start(self, prompt_blocks: list[dict[str, Any]]) -> None:
+        bridge = self.session.bridge
+        if bridge is None:
+            raise RuntimeError("MCP bridge session has no bridge server.")
+        bridge.set_on_call(self._on_parked_call)
+        bridge.set_on_foreign_tool(self._on_foreign_tool)
+        text_sink = _StreamingSink(self.events, "text")
+        reasoning_sink = _StreamingSink(self.events, "reasoning")
+        self.text_parts = text_sink
+        self.reasoning_parts = reasoning_sink
+        prompt = {"sessionId": self.session_id, "prompt": prompt_blocks}
+
+        def worker() -> None:
+            try:
+                self.result = self.session.request(
+                    "session/prompt", prompt, text_parts=text_sink, reasoning_parts=reasoning_sink)
+            except BaseException as exc:  # health: allow BLE001 -- handed to the caller thread
+                self.error = exc
+            finally:
+                self.events.put(("done", None))
+
+        self.worker = threading.Thread(target=worker, name=f"acp-bridge-{self.session_id}", daemon=True)
+        self.worker.start()
+
+    def deliver_results(self, messages: list[dict[str, Any]]) -> int:
+        delivered = 0
+        for message in messages:
+            if not isinstance(message, dict) or str(message.get("role") or "").strip().lower() != "tool":
+                continue
+            call_id = str(message.get("tool_call_id") or "").strip()
+            if not call_id:
+                continue
+            with self._pending_lock:
+                call = self.pending_calls.pop(call_id, None)
+            if call is None:
+                continue
+            text, images = extract_tool_result_payload(message.get("content"))
+            call.respond(text, images, is_error=bool(message.get("is_error")))
+            delivered += 1
+        return delivered
+
+    def abort(self, reason: str) -> None:
+        if self._aborted:
+            return
+        self._aborted = True
+        if self.fatal_error is None:
+            self.fatal_error = reason
+        self.session.cancel_prompt()
+        with self._pending_lock:
+            calls = list(self.pending_calls.values())
+            self.pending_calls.clear()
+        for call in calls:
+            call.fail(reason)
+        self.events.put(("fatal", reason))
+        self.session.close()
 
 
 class ACPClient:
@@ -764,13 +1052,18 @@ class ACPClient:
         self, *, api_key: str | None = None, base_url: str | None = None, default_headers: dict[str, str] | None = None,
         acp_command: str | None = None, acp_args: list[str] | None = None, acp_cwd: str | None = None, command: str | None = None,
         args: list[str] | None = None, process_env: Callable[[], dict[str, str]] | None = None,
-        select_model: bool = True, timeout_cap: float | None = None, **_: Any,
+        select_model: bool = True, timeout_cap: float | None = None,
+        mcp_bridge: bool = False, session_meta: Mapping[str, Any] | None = None,
+        bridge_tool_timeout: float = 170.0, **_: Any,
     ):
         self.api_key, self.base_url = api_key or self.placeholder_model, base_url or self.marker_base_url
         self._default_headers = dict(default_headers or {})
         self._process_env = process_env or _build_subprocess_env
         self._select_model = select_model
         self._timeout_cap = timeout_cap
+        self._mcp_bridge = bool(mcp_bridge)
+        self._session_meta = dict(session_meta or {})
+        self._bridge_tool_timeout = max(1.0, float(bridge_tool_timeout))
         self._acp_command = acp_command or command or self._resolve_command()
         self._acp_args = list(acp_args or args or self._resolve_args())
         # The session's workspace, not the process cwd: under the gateway every turn runs in
@@ -786,6 +1079,8 @@ class ACPClient:
         self._active_process_lock = threading.Lock()
         self._idle_sessions: list[_ACPSession] = []
         self._idle_sessions_lock = threading.Lock()
+        self._bridge_turns: list[_BridgeTurn] = []
+        self._bridge_turns_lock = threading.Lock()
         # Per-thread turn usage from the last ``session/prompt`` result (shared clients run concurrently).
         self._turn_usage = threading.local()
 
@@ -809,6 +1104,10 @@ class ACPClient:
         self._terminate_process(proc)
 
     def close(self) -> None:
+        with self._bridge_turns_lock:
+            turns, self._bridge_turns = tuple(self._bridge_turns), []
+        for turn in turns:
+            turn.abort("ACP client closed")
         with self._idle_sessions_lock:
             idle, self._idle_sessions = tuple(self._idle_sessions), []
         for sess in idle:
@@ -827,10 +1126,13 @@ class ACPClient:
         self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None, timeout: float | None = None,
         tools: list[dict[str, Any]] | None = None, tool_choice: Any = None, stream: bool = False, **_: Any,
     ) -> Any:
-        prompt_text = _format_messages_as_prompt(messages or [], model=model, tools=tools, tool_choice=tool_choice)
         seconds = _effective_timeout(timeout)
         if self._timeout_cap is not None:
             seconds = min(seconds, self._timeout_cap)
+        if self._mcp_bridge:
+            return self._create_bridge_chat_completion(
+                model=model, messages=messages or [], seconds=seconds, tools=tools, tool_choice=tool_choice, stream=stream)
+        prompt_text = _format_messages_as_prompt(messages or [], model=model, tools=tools, tool_choice=tool_choice)
         if stream and self._can_stream_prompt():
             return self._stream_chat_completion(
                 prompt_text=prompt_text, model=model, timeout_seconds=seconds)
@@ -850,6 +1152,194 @@ class ACPClient:
             model=model or self.placeholder_model,
         )
         return _completion_to_stream_chunks(completion) if stream else completion
+
+    def _create_bridge_chat_completion(
+        self, *, model: str | None, messages: list[dict[str, Any]], seconds: float,
+        tools: list[dict[str, Any]] | None, tool_choice: Any, stream: bool,
+    ) -> Any:
+        """Start or continue a Parked-MCP turn; return stream chunks or one OpenAI completion."""
+        self._turn_usage.value = None
+        turn = self._find_bridge_turn(messages)
+        if turn is not None:
+            turn.deliver_results(messages)
+            turn.session.deadline = max(turn.session.deadline, time.monotonic() + seconds)
+        else:
+            effective_tools = mcp_tools_from_request(tools, tool_choice)
+            sess = self._acquire_bridge_session(seconds, effective_tools)
+            turn = None
+            try:
+                self._apply_model_selection(sess.session, sess.request, model)
+                self._apply_session_mode(sess.session, sess.request)
+                self._apply_thought_level(sess.session, sess.request)
+                prompt_blocks = self._bridge_prompt_blocks(sess, messages, model, tools, tool_choice)
+                turn = _BridgeTurn(self, sess, timeout_seconds=seconds)
+                with self._bridge_turns_lock:
+                    self._bridge_turns.append(turn)
+                turn.start(prompt_blocks)
+            except BaseException:
+                if turn is not None:
+                    self._abort_bridge_turn(turn, "failed to start ACP bridge turn")
+                else:
+                    sess.close()
+                raise
+        chunks = self._bridge_stream_chunks(turn, model or self.placeholder_model)
+        if stream:
+            return chunks
+        return self._completion_from_bridge_chunks(chunks, model)
+
+    def _bridge_prompt_blocks(
+        self, session: _ACPSession, messages: list[dict[str, Any]], model: str | None,
+        tools: list[dict[str, Any]] | None, tool_choice: Any,
+    ) -> list[dict[str, Any]]:
+        text = _format_messages_as_prompt(
+            messages, model=model, tools=tools, tool_choice=tool_choice, bridge_mode=True)
+        capabilities = session.agent_capabilities.get("promptCapabilities")
+        capabilities = capabilities if isinstance(capabilities, dict) else {}
+        last_user = next(
+            (m for m in reversed(messages) if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user"),
+            None,
+        )
+        media_blocks, notes = prompt_media_blocks(
+            last_user.get("content") if isinstance(last_user, dict) else None,
+            allow_image=bool(capabilities.get("image")), allow_audio=bool(capabilities.get("audio")),
+        )
+        if notes:
+            text += "\n\n" + "\n".join(notes)
+        return [{"type": "text", "text": text}, *media_blocks]
+
+    def _find_bridge_turn(self, messages: list[dict[str, Any]]) -> _BridgeTurn | None:
+        tool_ids = {
+            str(m.get("tool_call_id") or "").strip()
+            for m in messages
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "tool"
+        }
+        tool_ids.discard("")
+        if not tool_ids:
+            return None
+        with self._bridge_turns_lock:
+            turns = list(self._bridge_turns)
+        for turn in reversed(turns):
+            with turn._pending_lock:
+                if any(call_id in turn.pending_calls for call_id in tool_ids):
+                    return turn
+        return None
+
+    def _next_bridge_event(self, turn: _BridgeTurn) -> tuple[str, Any]:
+        if turn.deferred:
+            return turn.deferred.pop(0)
+        return turn.events.get()
+
+    def _collect_bridge_calls(self, turn: _BridgeTurn, first: dict[str, Any]) -> list[dict[str, Any]]:
+        calls = [first]
+        deadline = time.monotonic() + _BRIDGE_COLLECT_WINDOW_SECONDS
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                kind, payload = turn.events.get(timeout=min(remaining, 0.02))
+            except queue.Empty:
+                continue
+            if kind == "tool_call":
+                calls.append(payload)
+            else:
+                turn.deferred.append((kind, payload))
+        return calls
+
+    def _bridge_stream_chunks(self, turn: _BridgeTurn, model_name: str) -> Iterator[Any]:
+        """Stream one Hermes model response; a parked MCP call ends the response at tool_calls."""
+        while True:
+            kind, payload = self._next_bridge_event(turn)
+            if kind == "text":
+                if payload:
+                    yield _stream_delta_chunk(model=model_name, content=str(payload))
+            elif kind == "reasoning":
+                if payload:
+                    yield _stream_delta_chunk(model=model_name, reasoning=str(payload))
+            elif kind == "tool_call":
+                calls = self._collect_bridge_calls(turn, payload)
+                tool_calls = [
+                    _build_openai_tool_call(call_id=str(call["id"]), name=str(call["name"]), arguments=str(call["arguments"]))
+                    for call in calls
+                ]
+                yield _stream_delta_chunk(
+                    model=model_name, tool_calls=_tool_call_deltas(tool_calls), finish_reason="tool_calls")
+                return
+            elif kind == "fatal":
+                message = str(payload)
+                self._abort_bridge_turn(turn, message)
+                raise RuntimeError(message)
+            else:  # done
+                if turn.worker is not None:
+                    turn.worker.join(timeout=5.0)
+                if turn.fatal_error:
+                    message = turn.fatal_error
+                    self._abort_bridge_turn(turn, message)
+                    raise RuntimeError(message)
+                if turn.error is not None:
+                    error = turn.error
+                    self._finish_bridge_turn(turn, reusable=False)
+                    raise error
+                usage = _usage_from_prompt_result(turn.result if isinstance(turn.result, dict) else None)
+                self._turn_usage.value = usage
+                full_text = "".join(str(part) for part in turn.text_parts)
+                tool_calls, _cleaned = _extract_tool_calls_from_text(full_text)
+                if tool_calls:
+                    self._finish_bridge_turn(turn, reusable=True)
+                    yield _stream_delta_chunk(
+                        model=model_name, tool_calls=_tool_call_deltas(tool_calls), finish_reason="tool_calls")
+                else:
+                    self._finish_bridge_turn(turn, reusable=True)
+                    yield _stream_delta_chunk(model=model_name, finish_reason="stop")
+                yield _stream_usage_chunk(model_name, usage)
+                return
+
+    def _completion_from_bridge_chunks(self, chunks: Iterator[Any], model: str | None) -> Any:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls: list[Any] = []
+        finish_reason: str | None = None
+        usage = _usage_from_prompt_result(None)
+        for chunk in chunks:
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
+            for choice in getattr(chunk, "choices", []) or []:
+                delta = choice.delta
+                if getattr(delta, "content", None):
+                    content_parts.append(str(delta.content))
+                if getattr(delta, "reasoning", None):
+                    reasoning_parts.append(str(delta.reasoning))
+                for call in getattr(delta, "tool_calls", None) or []:
+                    function = call.function
+                    tool_calls.append(_build_openai_tool_call(
+                        call_id=str(call.id), name=str(function.name), arguments=str(function.arguments)))
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+        message = SimpleNamespace(
+            content="".join(content_parts).strip(), tool_calls=tool_calls,
+            reasoning="".join(reasoning_parts) or None,
+            reasoning_content="".join(reasoning_parts) or None, reasoning_details=None,
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=message, finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"))],
+            usage=usage, model=model or self.placeholder_model,
+        )
+
+    def _finish_bridge_turn(self, turn: _BridgeTurn, *, reusable: bool) -> None:
+        with self._bridge_turns_lock:
+            if turn in self._bridge_turns:
+                self._bridge_turns.remove(turn)
+        if turn.session.bridge is not None:
+            turn.session.bridge.set_on_call(None)
+            turn.session.bridge.set_on_foreign_tool(None)
+        if reusable and not turn._aborted and turn.session.alive():
+            self._release_prompt_session(turn.session, reusable=True)
+        else:
+            turn.session.close()
+
+    def _abort_bridge_turn(self, turn: _BridgeTurn, reason: str) -> None:
+        with self._bridge_turns_lock:
+            if turn in self._bridge_turns:
+                self._bridge_turns.remove(turn)
+        turn.abort(reason)
 
     def _spawn(self) -> subprocess.Popen[str]:
         # Fast-fail when the CLI rejects --acp (else the parent waits the full child timeout for stdout that
@@ -901,6 +1391,27 @@ class ACPClient:
                 sess = self._idle_sessions.pop() if self._idle_sessions else None
             if sess is None:
                 return _ACPSession(self, timeout_seconds)
+            timer, sess.idle_timer = sess.idle_timer, None
+            if timer is not None:
+                timer.cancel()
+            if sess.alive():
+                sess.deadline = time.monotonic() + timeout_seconds
+                return sess
+            sess.close()
+
+    def _acquire_bridge_session(self, timeout_seconds: float, tools: list[dict[str, Any]]) -> _ACPSession:
+        """Reuse an idle bridge session only when it exposes the same MCP tool set."""
+        signature = tools_signature(tools)
+        while True:
+            with self._idle_sessions_lock:
+                match = next(
+                    (i for i, s in enumerate(self._idle_sessions)
+                     if s.bridge is not None and s.bridge_signature == signature),
+                    None,
+                )
+                sess = self._idle_sessions.pop(match) if match is not None else None
+            if sess is None:
+                return _ACPSession(self, timeout_seconds, bridge_tools=tools)
             timer, sess.idle_timer = sess.idle_timer, None
             if timer is not None:
                 timer.cancel()
@@ -1010,6 +1521,8 @@ class ACPClient:
 
     def _apply_model_selection(self, session: dict[str, Any], request: Callable[..., Any], model: str | None) -> None:
         """Apply the requested model over ACP; any failure keeps the session default."""
+        if not self._select_model:
+            return
         requested_model = str(model or "").strip()
         if not requested_model or requested_model == self.placeholder_model:
             return
@@ -1081,7 +1594,7 @@ class ACPClient:
 
     def _handle_server_message(
         self, msg: dict[str, Any], *, process: subprocess.Popen[str], cwd: str, text_parts: list[str] | None, reasoning_parts: list[str] | None,
-        allow_file_requests: bool = True,
+        allow_file_requests: bool = True, bridge: ParkedMcpServer | None = None,
     ) -> bool:
         """Consume a server->client message; True when handled (notification or request answered)."""
         method = msg.get("method")
@@ -1089,10 +1602,21 @@ class ACPClient:
             return False
         if method == "session/update":
             update = (msg.get("params") or {}).get("update") or {}
+            if not isinstance(update, dict):
+                return True
+            update_kind = str(update.get("sessionUpdate") or "").strip()
+            if bridge is not None and update_kind in ("tool_call", "tool_call_update"):
+                if _bridge_frame_is_ours(update, bridge):
+                    bridge.note_known_call(str(update.get("toolCallId") or "").strip())
+                elif str(update.get("status") or "").strip() in ("in_progress", "completed"):
+                    # Upstream's tripwire for native tools that slipped past disabledTools:
+                    # close on any running tool call not attributable to our loopback MCP server.
+                    bridge.report_foreign_tool(update)
+                    return True
             content = update.get("content") or {}
             chunk_text = str(content.get("text") or "") if isinstance(content, dict) else ""
             sinks = {"agent_message_chunk": text_parts, "agent_thought_chunk": reasoning_parts}
-            if chunk_text and (sink := sinks.get(str(update.get("sessionUpdate") or "").strip())) is not None:
+            if chunk_text and (sink := sinks.get(update_kind)) is not None:
                 sink.append(chunk_text)
             return True
         if process.stdin is None:
@@ -1101,10 +1625,13 @@ class ACPClient:
         if method == "session/request_permission":
             params = msg.get("params")
             outcome = None
-            try:
-                outcome = self.permission_response(params if isinstance(params, dict) else {})
-            except Exception as exc:
-                logger.exception("%s permission_response failed; cancelling permission request: %s", self.label, exc)
+            if bridge is not None:
+                outcome = _bridge_permission_response(params if isinstance(params, dict) else {}, bridge)
+            else:
+                try:
+                    outcome = self.permission_response(params if isinstance(params, dict) else {})
+                except Exception as exc:
+                    logger.exception("%s permission_response failed; cancelling permission request: %s", self.label, exc)
             valid = (
                 isinstance(outcome, dict)
                 and outcome.get("outcome") in ("selected", "cancelled")
@@ -1114,8 +1641,8 @@ class ACPClient:
                 outcome = {"outcome": "cancelled"}
             response = _jsonrpc_result(message_id, {"outcome": outcome})
         elif method in _FS_HANDLERS:
-            if not allow_file_requests:
-                response = _jsonrpc_error(message_id, -32601, "File access is unavailable during model discovery.")
+            if bridge is not None or not allow_file_requests:
+                response = _jsonrpc_error(message_id, -32601, "File access is disabled for Hermes MCP bridge sessions.")
             else:
                 try:
                     response = _jsonrpc_result(message_id, _FS_HANDLERS[method](msg.get("params") or {}, cwd))

@@ -58,7 +58,14 @@ Options for the host's Agent Client Protocol subprocess.
 `from hermes_sdk.models import AcpOptions`
 
 ```python
-AcpOptions(env: Mapping[str, str] = dict(), select_model: bool = True, timeout: float | None = None)
+AcpOptions(
+    env: Mapping[str, str] = dict(),
+    select_model: bool = True,
+    timeout: float | None = None,
+    mcp_bridge: bool = False,
+    session_meta: Mapping[str, Any] = dict(),
+    bridge_tool_timeout: float = 170.0,
+)
 ```
 
 ## ApiEndpoint [#api-endpoint]
