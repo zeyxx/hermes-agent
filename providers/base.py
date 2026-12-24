@@ -677,6 +677,10 @@ class ProviderProfile:
                 client_kwargs["process_env"] = partial(acp_environment, self)
                 client_kwargs["select_model"] = self.acp_options.select_model
                 client_kwargs["timeout_cap"] = self.acp_options.timeout
+                client_kwargs["mcp_bridge"] = self.acp_options.mcp_bridge
+                client_kwargs["session_meta"] = self.acp_options.session_meta
+                client_kwargs["bridge_tool_timeout"] = self.acp_options.bridge_tool_timeout
+                client_kwargs["bridge_workspace_files"] = self.acp_options.bridge_workspace_files
             return ACPClient(**client_kwargs)
         return None
 
