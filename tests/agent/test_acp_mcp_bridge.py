@@ -289,11 +289,22 @@ def test_acp_options_bridge_validation_and_provider_wiring() -> None:
         AcpOptions(bridge_tool_timeout=0)
     with pytest.raises(ValueError):
         AcpOptions(bridge_tool_timeout=float("inf"))
+    with pytest.raises(ValueError):
+        AcpOptions(bridge_workspace_files=["not", "a", "mapping"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        AcpOptions(bridge_workspace_files={"../escape.md": "no"})
+    with pytest.raises(ValueError):
+        AcpOptions(bridge_workspace_files={".agents/agent.md": 123})  # type: ignore[dict-item]
+    bridge_files = {".agents/agents/hermes-bridge/agent.md": "---\nname: hermes-bridge\n---\n"}
     profile = ModelProvider(
         "bridge-test",
         ExternalProcess(
             "fake-cli",
-            acp=AcpOptions(mcp_bridge=True, session_meta={"vendor": {"eager": ["$mcp_server"]}}),
+            acp=AcpOptions(
+                mcp_bridge=True,
+                session_meta={"vendor": {"eager": ["$mcp_server"]}},
+                bridge_workspace_files=bridge_files,
+            ),
         ),
     ).profile()
     client = profile.create_client()
@@ -301,6 +312,7 @@ def test_acp_options_bridge_validation_and_provider_wiring() -> None:
     assert client._mcp_bridge is True
     assert client._session_meta == {"vendor": {"eager": ["$mcp_server"]}}
     assert client._bridge_tool_timeout == 170.0
+    assert client._bridge_workspace_files == bridge_files
 
 
 def test_parked_mcp_server_round_trip_and_auth() -> None:
@@ -503,3 +515,45 @@ def test_bridge_reuses_session_only_for_same_tool_set(tmp_path: Path) -> None:
         assert len([e for e in events if e["event"] == "session_new"]) == 2
     finally:
         client.close()
+
+
+def test_bridge_workspace_file_created_lazily_and_never_overwritten(tmp_path: Path) -> None:
+    script, log = _write_agent(tmp_path)
+    rel = ".agents/agents/hermes-bridge/agent.md"
+    doc = "---\nname: hermes-bridge\nmainAgent: true\nsubagent: false\ninheritMcp: false\ntools: []\n---\n"
+    client = _client(tmp_path, script, log, mcp_bridge=True,
+                     bridge_workspace_files={rel: doc})
+    try:
+        client.list_models()
+        assert not (tmp_path / rel).exists(), "model discovery must not mutate the workspace"
+        client.chat.completions.create(model="fake", messages=[{"role": "user", "content": "plain"}],
+                                       tools=[_tool("echo")], timeout=20)
+        assert (tmp_path / rel).read_text(encoding="utf-8") == doc
+    finally:
+        client.close()
+
+    same = _client(tmp_path, script, log, mcp_bridge=True, bridge_workspace_files={rel: doc})
+    try:
+        same.chat.completions.create(model="fake", messages=[{"role": "user", "content": "plain"}],
+                                     tools=[_tool("echo")], timeout=20)
+        assert (tmp_path / rel).read_text(encoding="utf-8") == doc
+    finally:
+        same.close()
+
+    (tmp_path / rel).write_text("user-owned\n", encoding="utf-8")
+    conflict = _client(tmp_path, script, log, mcp_bridge=True, bridge_workspace_files={rel: doc})
+    try:
+        with pytest.raises(RuntimeError, match="already exists"):
+            conflict.chat.completions.create(
+                model="fake", messages=[{"role": "user", "content": "plain"}], tools=[_tool("echo")], timeout=20)
+        assert (tmp_path / rel).read_text(encoding="utf-8") == "user-owned\n"
+    finally:
+        conflict.close()
+
+
+def test_bridge_workspace_file_path_escape_is_rejected(tmp_path: Path) -> None:
+    script, log = _write_agent(tmp_path)
+    with pytest.raises(ValueError):
+        _client(tmp_path, script, log, mcp_bridge=True, bridge_workspace_files={"../outside.md": "x"})
+    with pytest.raises(ValueError):
+        _client(tmp_path, script, log, mcp_bridge=True, bridge_workspace_files={"/abs.md": "x"})

@@ -65,6 +65,7 @@ AcpOptions(
     mcp_bridge: bool = False,
     session_meta: Mapping[str, Any] = dict(),
     bridge_tool_timeout: float = 170.0,
+    bridge_workspace_files: Mapping[str, str] = dict(),
 )
 ```
 

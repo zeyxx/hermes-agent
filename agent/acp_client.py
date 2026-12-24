@@ -30,7 +30,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import IO, Any, cast
 
@@ -98,6 +98,19 @@ _INITIALIZE_PARAMS = {
     "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
 }
 _BRIDGE_COLLECT_WINDOW_SECONDS = 0.15
+
+
+def _bridge_workspace_relpath(rel: str) -> PurePosixPath:
+    """Validate a provider-declared bridge workspace path: relative, no escape, no backslash."""
+    if not isinstance(rel, str) or not rel.strip() or "\\" in rel:
+        raise ValueError(f"ACP bridge workspace path must stay inside the session workspace: {rel!r}")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"ACP bridge workspace path must stay inside the session workspace: {rel!r}")
+    path = PurePosixPath(rel)
+    if path.is_absolute():
+        raise ValueError(f"ACP bridge workspace path must stay inside the session workspace: {rel!r}")
+    return path
 
 
 def _initialize_params(*, advertise_file_requests: bool) -> dict[str, Any]:
@@ -707,6 +720,8 @@ class _ACPSession:
         self.session: dict[str, Any] = {}
         self._write_lock = threading.Lock()
         try:
+            if self.bridge is not None:
+                client._prepare_bridge_workspace()
             raw_process = client._spawn()
         except BaseException:
             if self.bridge is not None:
@@ -1054,7 +1069,8 @@ class ACPClient:
         args: list[str] | None = None, process_env: Callable[[], dict[str, str]] | None = None,
         select_model: bool = True, timeout_cap: float | None = None,
         mcp_bridge: bool = False, session_meta: Mapping[str, Any] | None = None,
-        bridge_tool_timeout: float = 170.0, **_: Any,
+        bridge_tool_timeout: float = 170.0, bridge_workspace_files: Mapping[str, str] | None = None,
+        **_: Any,
     ):
         self.api_key, self.base_url = api_key or self.placeholder_model, base_url or self.marker_base_url
         self._default_headers = dict(default_headers or {})
@@ -1064,6 +1080,18 @@ class ACPClient:
         self._mcp_bridge = bool(mcp_bridge)
         self._session_meta = dict(session_meta or {})
         self._bridge_tool_timeout = max(1.0, float(bridge_tool_timeout))
+        if bridge_workspace_files is None:
+            self._bridge_workspace_files: dict[str, str] = {}
+        elif not isinstance(bridge_workspace_files, Mapping):
+            raise ValueError("ACP bridge_workspace_files must be a mapping")
+        else:
+            self._bridge_workspace_files = {}
+            for rel, content in bridge_workspace_files.items():
+                _bridge_workspace_relpath(rel)
+                if not isinstance(content, str):
+                    raise ValueError("ACP bridge_workspace_files must map relative paths to strings")
+                self._bridge_workspace_files[str(rel)] = content
+        self._bridge_workspace_lock = threading.Lock()
         self._acp_command = acp_command or command or self._resolve_command()
         self._acp_args = list(acp_args or args or self._resolve_args())
         # The session's workspace, not the process cwd: under the gateway every turn runs in
@@ -1340,6 +1368,40 @@ class ACPClient:
             if turn in self._bridge_turns:
                 self._bridge_turns.remove(turn)
         turn.abort(reason)
+
+    def _prepare_bridge_workspace(self) -> None:
+        """Create provider-declared bridge files lazily, never overwriting a different file."""
+        if not self._bridge_workspace_files:
+            return
+        root = Path(self._acp_cwd).resolve()
+        with self._bridge_workspace_lock:
+            for rel, content in self._bridge_workspace_files.items():
+                path = _bridge_workspace_relpath(rel)
+                target = root.joinpath(*path.parts)
+                if not target.resolve(strict=False).is_relative_to(root):
+                    raise ValueError(f"ACP bridge workspace path escapes the session workspace: {rel!r}")
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not target.parent.resolve().is_relative_to(root):
+                        raise ValueError(f"ACP bridge workspace path escapes the session workspace: {rel!r}")
+                    try:
+                        with open(target, "x", encoding="utf-8") as handle:
+                            handle.write(content)
+                    except FileExistsError:
+                        if not target.is_file():
+                            raise RuntimeError(
+                                f"{self.label} bridge workspace path already exists and is not a file: {rel}") from None
+                        try:
+                            existing = target.read_text(encoding="utf-8")
+                        except OSError as exc:
+                            raise RuntimeError(
+                                f"{self.label} bridge workspace file is unreadable: {rel}: {exc}") from exc
+                        if existing != content:
+                            raise RuntimeError(
+                                f"{self.label} bridge workspace file already exists with different content: {rel}"
+                            ) from None
+                except OSError as exc:
+                    raise RuntimeError(f"{self.label} could not prepare bridge workspace file {rel}: {exc}") from exc
 
     def _spawn(self) -> subprocess.Popen[str]:
         # Fast-fail when the CLI rejects --acp (else the parent waits the full child timeout for stdout that

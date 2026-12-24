@@ -680,6 +680,7 @@ class ProviderProfile:
                 client_kwargs["mcp_bridge"] = self.acp_options.mcp_bridge
                 client_kwargs["session_meta"] = self.acp_options.session_meta
                 client_kwargs["bridge_tool_timeout"] = self.acp_options.bridge_tool_timeout
+                client_kwargs["bridge_workspace_files"] = self.acp_options.bridge_workspace_files
             return ACPClient(**client_kwargs)
         return None
 

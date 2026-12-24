@@ -4,6 +4,7 @@ import inspect
 import math
 from argparse import Namespace
 from collections.abc import Awaitable, Callable, Mapping
+from pathlib import PurePosixPath
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, TypeVar, Unpack, cast
@@ -102,6 +103,9 @@ class AcpOptions:
     exposes the request's Hermes tools over a loopback MCP server and disables native ACP tools;
     `session_meta` is copied into `session/new` with `$mcp_server` expanded to the generated
     server name, letting a provider declare vendor settings without core knowing the vendor.
+    `bridge_workspace_files` maps relative workspace paths to files a provider needs in the
+    session workspace (for example a CLI agent profile); a bridge session creates missing files
+    exclusively and refuses to overwrite a different existing file.
     """
 
     env: Mapping[str, str] = field(default_factory=dict)
@@ -110,6 +114,7 @@ class AcpOptions:
     mcp_bridge: bool = False
     session_meta: Mapping[str, Any] = field(default_factory=dict)
     bridge_tool_timeout: float = 170.0
+    bridge_workspace_files: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.timeout is not None and (not math.isfinite(self.timeout) or self.timeout <= 0):
@@ -118,6 +123,16 @@ class AcpOptions:
             raise ValueError("ACP mcp_bridge must be a boolean")
         if not isinstance(self.session_meta, Mapping):
             raise ValueError("ACP session_meta must be a mapping")
+        if not isinstance(self.bridge_workspace_files, Mapping):
+            raise ValueError("ACP bridge_workspace_files must be a mapping")
+        for rel, content in self.bridge_workspace_files.items():
+            if not isinstance(rel, str) or not isinstance(content, str):
+                raise ValueError("ACP bridge_workspace_files must map relative paths to strings")
+            parts = rel.split("/")
+            if not rel.strip() or "\\" in rel or any(part in ("", ".", "..") for part in parts):
+                raise ValueError(f"ACP bridge workspace path must stay inside the session workspace: {rel!r}")
+            if PurePosixPath(rel).is_absolute():
+                raise ValueError(f"ACP bridge workspace path must stay inside the session workspace: {rel!r}")
         if not math.isfinite(self.bridge_tool_timeout) or self.bridge_tool_timeout <= 0:
             raise ValueError("An ACP bridge tool timeout must be finite and positive")
 
