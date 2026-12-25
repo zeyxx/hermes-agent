@@ -1798,6 +1798,11 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         _cp(_accent_line(_t("reasoning.effort_set", effort=effort_display_label(arg, *_route),
                             scope=_scope_outcome(explicit_global, saved))))
 
+    def _handle_acp_command(self, cmd: str):
+        """Handle /acp [status|mode <id>|thought <level>|reset [mode|thought]] — profile-scoped ACP overrides."""
+        from agent import acp_runtime
+        _cp(acp_runtime.handle_command(_command_arg(cmd)))
+
     def _handle_busy_command(self, cmd: str):
         """Handle /busy [status|queue|steer|interrupt] — what Enter does while Hermes is working."""
         arg = _command_arg(cmd, lower=True)

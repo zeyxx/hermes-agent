@@ -35,6 +35,7 @@ NOT_A_LOCAL_READ = {
             "through its own dialog",
     "rollback": "restores filesystem checkpoints",
     "resume": "switches the messaging chat's session; local clients resume by id; bare lists origin-scoped (`/resume all` needs a messaging admin)",
+    "acp": "profile-scoped ACP runtime overrides (mode, thought level), applied on the next turn without a gateway restart",
 }
 # The read-only argument forms of a read whose other subcommands write.
 READ_FORMS = {"usage": "bare only (`reset` refused)", "memory": "bare / `pending`",

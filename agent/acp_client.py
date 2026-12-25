@@ -307,6 +307,42 @@ def _session_mode_request(session: dict[str, Any], requested_mode: str) -> tuple
     return "session/set_mode", {"sessionId": session_id, "modeId": requested_mode}
 
 
+def _sync_session_config_state(session: dict[str, Any], method: str, params: dict[str, Any], result: Any) -> None:
+    """Reflect a successful config request in the cached session state.
+
+    Idle ACP sessions are reused across turns; without updating the advertised
+    current values, switching back to a previously-current mode (e.g. ``plan`` ->
+    ``default``) looks like a no-op and is never sent to the agent.
+    """
+    if isinstance(result, dict) and isinstance(result.get("configOptions"), list):
+        session["configOptions"] = result["configOptions"]
+        mode_option = _mode_config_option(session)
+        modes = session.get("modes")
+        if mode_option is not None and isinstance(modes, dict):
+            current = str(mode_option.get("currentValue") or "").strip()
+            if current:
+                modes["currentModeId"] = current
+    config_id = str(params.get("configId") or "").strip()
+    if method == "session/set_config_option" and config_id:
+        value = params.get("value")
+        for option in session.get("configOptions") or []:
+            if isinstance(option, dict) and str(option.get("id") or "").strip() == config_id:
+                option["currentValue"] = value
+        mode_option = _mode_config_option(session)
+        if mode_option is not None and str(mode_option.get("id") or "").strip() == config_id:
+            modes = session.get("modes")
+            if isinstance(modes, dict):
+                modes["currentModeId"] = value
+    elif method == "session/set_mode":
+        value = params.get("modeId")
+        modes = session.get("modes")
+        if isinstance(modes, dict):
+            modes["currentModeId"] = value
+        option = _mode_config_option(session)
+        if option is not None:
+            option["currentValue"] = value
+
+
 def _session_thought_level_request(session: dict[str, Any], requested_level: str) -> tuple[str, dict[str, str]] | None:
     """ACP request selecting ``requested_level`` through the advertised ``thought_level`` config option.
 
@@ -1004,24 +1040,47 @@ class ACPClient:
         """Error message for a CLI that exited before answering, or None for the generic one."""
         return None
 
+    def enable_runtime_overrides(self) -> None:
+        """Opt into profile-scoped ``/acp`` runtime overrides for mode and thought level.
+
+        Clients only read the runtime store after this call; profiles without the
+        hook keep the environment/default behavior unchanged.
+        """
+        self._runtime_overrides_enabled = True
+
+    def _runtime_override(self, key: str) -> str | None:
+        if not getattr(self, "_runtime_overrides_enabled", False):
+            return None
+        from agent import acp_runtime
+
+        return acp_runtime.get_override(key)
+
     def session_mode(self) -> str | None:
         """ACP mode id to select after ``session/new``, or None to keep the agent default.
 
         The id must be one the session advertises (``modes.availableModes`` or the ACP v1
         ``mode`` config option); an unavailable mode is logged and ignored. Applied after
-        model selection, which may reset other config options. Defaults to the value of
+        model selection, which may reset other config options. Prefers a profile runtime
+        override when :meth:`enable_runtime_overrides` was called, else the value of
         ``mode_env_var`` when that class attribute is set.
         """
-        return os.getenv(self.mode_env_var, "").strip() if self.mode_env_var else None
+        if not self.mode_env_var:
+            return None
+        override = self._runtime_override("mode")
+        return override if override else os.getenv(self.mode_env_var, "").strip()
 
     def thought_level(self) -> str | None:
         """ACP ``thought_level`` value to select after ``session/new``, or None to keep the default.
 
         The value must be one the session advertises in its ``thought_level`` config option; an
         unavailable level is logged and ignored. Applied after model and mode selection.
-        Defaults to the value of ``thought_level_env_var`` when that class attribute is set.
+        Prefers a profile runtime override when :meth:`enable_runtime_overrides` was called,
+        else the value of ``thought_level_env_var`` when that class attribute is set.
         """
-        return os.getenv(self.thought_level_env_var, "").strip() if self.thought_level_env_var else None
+        if not self.thought_level_env_var:
+            return None
+        override = self._runtime_override("thought_level")
+        return override if override else os.getenv(self.thought_level_env_var, "").strip()
 
     def permission_response(self, params: dict[str, Any]) -> dict[str, Any] | None:
         """ACP permission outcome for an agent's ``session/request_permission``, or None to cancel.
@@ -1392,7 +1451,7 @@ class ACPClient:
                             raise RuntimeError(
                                 f"{self.label} bridge workspace path already exists and is not a file: {rel}") from None
                         try:
-                            existing = target.read_text(encoding="utf-8")
+                            existing = target.read_text(encoding="utf-8-sig")
                         except OSError as exc:
                             raise RuntimeError(
                                 f"{self.label} bridge workspace file is unreadable: {rel}: {exc}") from exc
@@ -1592,7 +1651,8 @@ class ACPClient:
             selection = _model_selection_request(
                 session, requested_model, placeholder=self.placeholder_model, disabled=self.model_entry_disabled)
             if selection is not None:
-                request(*selection)
+                result = request(*selection)
+                _sync_session_config_state(session, *selection, result)
             else:
                 logger.warning("%s does not offer model %r; using the session default.", self.label, requested_model)
         # _request raises RuntimeError/TimeoutError/OSError (broken pipe); vendor ``session/new`` payload
@@ -1631,7 +1691,8 @@ class ACPClient:
                 if requested != _session_mode_current(session):
                     logger.warning("%s does not offer session mode %r; keeping the session default.", self.label, requested)
                 return
-            request(*selection)
+            result = request(*selection)
+            _sync_session_config_state(session, *selection, result)
         except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
             logger.warning("%s session mode selection failed; keeping the session default: %s", self.label, exc)
 
@@ -1650,7 +1711,8 @@ class ACPClient:
                 if requested != str(option.get("currentValue") or "").strip():
                     logger.warning("%s does not offer thought level %r; keeping the session default.", self.label, requested)
                 return
-            request(*selection)
+            result = request(*selection)
+            _sync_session_config_state(session, *selection, result)
         except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
             logger.warning("%s thought level selection failed; keeping the session default: %s", self.label, exc)
 
