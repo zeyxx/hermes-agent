@@ -1738,6 +1738,11 @@ class GatewaySlashCommandsMixin(
         # would publish the DEFAULT profile's diagnostics from another profile's chat.
         return await self._run_in_executor_with_context(_collect_and_upload)
 
+    async def _handle_acp_command(self, event: MessageEvent) -> str:
+        """Handle /acp — profile-scoped ACP runtime overrides applied on the next turn."""
+        from agent import acp_runtime
+        return acp_runtime.handle_command(event.get_command_args() or "")
+
     async def _handle_update_command(self, event: MessageEvent) -> str:
         """Handle /update — spawn ``hermes update`` detached (``setsid``) so it survives the gateway
         restart it may trigger; marker files let this or the next gateway process notify the user."""

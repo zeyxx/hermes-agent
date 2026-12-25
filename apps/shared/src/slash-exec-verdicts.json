@@ -1,4 +1,5 @@
 {
+  "/acp": true,
   "/agents": false,
   "/approvals": true,
   "/approve": true,

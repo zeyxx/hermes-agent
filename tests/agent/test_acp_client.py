@@ -352,3 +352,54 @@ def test_default_thought_level_hook_keeps_default(tmp_path, monkeypatch):
     reply, calls = _mode_turn(tmp_path, "config", client_cls=ACPClient)
     assert _config_calls(calls) == []
     assert reply == "mode default"
+
+
+# ── profile runtime overrides (hot switch) ───────────────────────────────────────────────
+
+
+class _RuntimeSettingsClient(ACPClient):
+    mode_env_var = "HERMES_TEST_MODE"
+    thought_level_env_var = "HERMES_TEST_THOUGHT_LEVEL"
+
+
+def test_runtime_overrides_are_opt_in_and_win_over_env(tmp_path, monkeypatch):
+    from agent import acp_runtime
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_TEST_MODE", "default")
+    monkeypatch.setenv("HERMES_TEST_THOUGHT_LEVEL", "high")
+    acp_runtime.set_override("mode", "plan")
+    acp_runtime.set_override("thought_level", "xhigh")
+    client = _RuntimeSettingsClient(command="true", args=[], acp_cwd=str(tmp_path))
+
+    # Existing clients never read the runtime store until the profile opts in.
+    assert (client.session_mode(), client.thought_level()) == ("default", "high")
+    client.enable_runtime_overrides()
+    assert (client.session_mode(), client.thought_level()) == ("plan", "xhigh")
+    acp_runtime.clear_override("mode")
+    assert client.session_mode() == "default"
+    assert client.thought_level() == "xhigh"
+
+
+def test_runtime_mode_override_switches_the_next_turn_without_recreating_client(tmp_path, monkeypatch):
+    from agent import acp_runtime
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_TEST_MODE", "default")
+    script = tmp_path / "mode_agent.py"
+    script.write_text(_MODE_SERVER, encoding="utf-8")
+    log = tmp_path / "mode-requests.jsonl"
+    client = _RuntimeSettingsClient(command=sys.executable, args=[str(script), str(log), "config"],
+                                    acp_cwd=str(tmp_path))
+    client.enable_runtime_overrides()
+
+    def turn() -> str:
+        return client.chat.completions.create(
+            messages=[{"role": "user", "content": "hi"}], timeout=30
+        ).choices[0].message.content
+
+    assert turn() == "mode default"
+    acp_runtime.set_override("mode", "plan")
+    assert turn() == "mode plan"
+    acp_runtime.clear_override("mode")
+    assert turn() == "mode default"
