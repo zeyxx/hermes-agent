@@ -1553,8 +1553,12 @@ def _profile_live_catalog(normalized: str) -> Optional[list[str]]:
     # Every non-api-key profile falls back to its own fallback_models (OAuth plugins have no
     # static _PROVIDER_MODELS row), exactly as api_key plugins do below.
     if profile.auth_type == "external_process":
+        from agent.secret_scope import UnscopedSecretError
+
         try:
             live = profile.fetch_models()
+        except UnscopedSecretError:
+            raise
         except Exception as exc:  # a failed subprocess launch degrades to the curated list, like api_key below
             logger.debug("external_process catalog fetch failed for %s: %s", normalized, exc)
             live = None
@@ -1731,8 +1735,12 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
             return _chat_catalog_rows(models)
         if _configured_relay_base_url(provider or "", respect_opt_in=False):  # declined relay: no vendor egress
             return _static_catalog(normalized, fetcher)
+    from agent.secret_scope import UnscopedSecretError
+
     try:
         models = _profile_live_catalog(normalized)
+    except UnscopedSecretError:
+        raise
     except Exception:
         models = None
     return _chat_catalog_rows(models) if models is not None else _static_catalog(normalized, fetcher)
@@ -1809,12 +1817,17 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         return None
 
     def _refresh() -> None:
+        from agent.secret_scope import UnscopedSecretError
+
         try:
             entry = (refresh_fn or _default_refresh)()
             if entry:
                 # _store_cache_entry re-reads under the write lock: the GUI read path spawns one of these
                 # per stale provider, so a plain load-modify-save would let concurrent warms drop rows.
                 _store_cache_entry(cache_key, entry)
+        except UnscopedSecretError:
+            # This runs in a detached thread, so signal the scope error without leaking its contents.
+            logger.warning("Model cache refresh failed: missing profile scope")
         except Exception:
             logger.debug("SWR refresh failed for %s", cache_key, exc_info=True)
         finally:

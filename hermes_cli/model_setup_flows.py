@@ -915,6 +915,9 @@ def _external_process_login_gate(profile, status) -> bool:
     import subprocess
     import sys
 
+    if status.get("logged_in") is None:
+        _say(f"  ✗ {status.get('detail') or 'Provider status could not be determined.'}")
+        return False
     if status["logged_in"]:
         plan = f" ({status['plan']})" if status.get("plan") else ""
         _say(f"  {profile.display_name} credentials: ✓{plan}", "")
@@ -941,7 +944,14 @@ def _external_process_login_gate(profile, status) -> bool:
     except (KeyboardInterrupt, OSError):
         print(retry)
         return False
-    if not profile.setup_status()["logged_in"]:
+    updated = profile.setup_status()
+    if updated is None or updated.get("available", True) is None or updated.get("logged_in") is None:
+        _say(f"  ✗ {(updated or {}).get('detail') or 'Provider status could not be determined.'}")
+        return False
+    if not updated.get("available", True):
+        _say(f"  ✗ {updated.get('detail') or 'Provider is unavailable.'}")
+        return False
+    if not updated["logged_in"]:
         print(retry)
         _note_setup_failure("auth")
         return False
@@ -963,8 +973,11 @@ def _plugin_flow_external_process(provider_id: str, profile) -> tuple[str, str] 
     # A profile that can ask its CLI (``setup_status``) gates on login before anything is saved.
     probe = profile.setup_status()
     if probe is not None:
+        if probe.get("available") is None:
+            _say(f"  ✗ {probe.get('detail') or 'Provider status could not be determined.'}")
+            return None
         if not probe["available"]:
-            _say(f"  ✗ {probe['detail']}")
+            _say(f"  ✗ {probe.get('detail') or 'Provider is unavailable.'}")
             return None
         if not _external_process_login_gate(profile, probe):
             return None
@@ -1043,14 +1056,24 @@ def _is_profile_plugin_flow_provider(provider_id: str) -> bool:
 def _plugin_flow_live_rows(profile, api_key: str, base_url: str) -> tuple[list[str] | None, dict[str, str]]:
     """``(live ids, {id: note})``. ``discover_models()`` (the account's own annotated picker, e.g.
     ``usage credits``) wins when the profile implements it; otherwise the plain ``fetch_models()``."""
-    with contextlib.suppress(Exception):
+    from agent.secret_scope import UnscopedSecretError
+
+    try:
         rows = profile.discover_models()
         if rows:
             _say(f"  Models below come from your {profile.display_name or profile.name} account.", "")
             return [r["id"] for r in rows], {r["id"]: r["note"] for r in rows if r.get("note")}
+    except UnscopedSecretError:
+        raise
+    except Exception:
+        pass
     live = None
-    with contextlib.suppress(Exception):
+    try:
         live = profile.fetch_models(api_key=api_key or None, base_url=base_url or None)
+    except UnscopedSecretError:
+        raise
+    except Exception:
+        pass
     return live, {}
 
 

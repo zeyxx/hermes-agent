@@ -142,6 +142,41 @@ def test_model_package_reads_owner_facts_and_starts_clis_without_hermes_secrets(
                 manager._plugin_host().shutdown()
 
 
+@pytest.mark.parametrize("value", ["", "   ", "\n"])
+def test_empty_dbus_address_is_omitted_but_other_empty_values_are_preserved(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    from hermes_cli.plugin_sdk.model_host import process_env
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    names = ("DBUS_SESSION_BUS_ADDRESS", "ANTHROPIC_BASE_URL")
+    monkeypatch.setattr("agent.secret_scope.get_secret", lambda name: value if name == names[0] else "")
+    manifest = PluginManifest(name="sample", optional_env=list(names))
+    env = process_env(names, manifest)
+    assert "DBUS_SESSION_BUS_ADDRESS" not in env
+    assert env["ANTHROPIC_BASE_URL"] == ""
+
+
+def test_dbus_address_obeys_multiplex_profile_scopes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.secret_scope import UnscopedSecretError, reset_multiplex_context, set_multiplex_context
+    from hermes_cli.plugin_sdk.model_host import process_env
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    name = "DBUS_SESSION_BUS_ADDRESS"
+    manifest = PluginManifest(name="sample", optional_env=[name])
+    monkeypatch.setenv(name, "unix:path=/launch-bus")
+    token = set_multiplex_context(True)
+    try:
+        with pytest.raises(UnscopedSecretError):
+            process_env((name,), manifest)
+        with bind_state(scope_for_profile(tmp_path / "a"), secrets={name: "unix:path=/profile-a"}, terminal=False):
+            assert process_env((name,), manifest)[name] == "unix:path=/profile-a"
+        with bind_state(scope_for_profile(tmp_path / "b"), secrets={}, terminal=False):
+            assert name not in process_env((name,), manifest)
+        with bind_state(scope_for_profile(tmp_path / "b"), secrets={name: ""}, terminal=False):
+            assert name not in process_env((name,), manifest)
+    finally:
+        reset_multiplex_context(token)
+
+
 def test_native_registration_keeps_no_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     from hermes_sdk.models import ClientOptions, ExternalProcess, ModelProvider, ProcessClient
 

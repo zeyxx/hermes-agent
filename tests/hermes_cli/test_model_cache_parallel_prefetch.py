@@ -18,6 +18,28 @@ import pytest
 # Thread-safe cache entry update (hermes_cli/models.py)
 # ---------------------------------------------------------------------------
 
+def test_background_refresh_reports_unscoped_access_without_secret_detail():
+    import threading
+    from agent.secret_scope import UnscopedSecretError
+    from hermes_cli import models
+
+    reported = threading.Event()
+    reports = []
+
+    def record(*args, **kwargs):
+        reports.append((args, kwargs))
+        reported.set()
+
+    def fail():
+        raise UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS", "synthetic private detail")
+
+    with patch.object(models.logger, "warning", side_effect=record):
+        models._spawn_swr_refresh("test-scope-refresh", fail)
+        assert reported.wait(5)
+    assert "scope" in str(reports).lower()
+    assert "synthetic private detail" not in str(reports)
+
+
 class TestStoreCacheEntry:
     """Verify ``_store_cache_entry`` writes safely under concurrency."""
 
@@ -162,6 +184,32 @@ class TestPrefetchProviderModelsParallel:
             _prefetch_provider_models_parallel(slugs)
 
         assert max_concurrent[0] > 1, "fetches were serial, not parallel"
+
+    def test_prefetch_preserves_profile_context(self):
+        from contextvars import ContextVar
+        from hermes_cli.model_switch_providers import _prefetch_provider_models_parallel
+
+        active_profile = ContextVar("test_active_profile", default=None)
+        seen = []
+        token = active_profile.set("profile-a")
+        try:
+            with patch("hermes_cli.models._load_provider_models_cache", return_value={}), \
+                 patch("hermes_cli.models._credential_fingerprint", return_value="fp"), \
+                 patch("hermes_cli.models.cached_provider_model_ids", side_effect=lambda *a, **k: seen.append(active_profile.get())):
+                _prefetch_provider_models_parallel(["provider-a", "provider-b"])
+        finally:
+            active_profile.reset(token)
+        assert seen == ["profile-a", "profile-a"]
+
+    def test_prefetch_propagates_unscoped_error(self):
+        from agent.secret_scope import UnscopedSecretError
+        from hermes_cli.model_switch_providers import _prefetch_provider_models_parallel
+
+        with patch("hermes_cli.models._load_provider_models_cache", return_value={}), \
+             patch("hermes_cli.models._credential_fingerprint", return_value="fp"), \
+             patch("hermes_cli.models.cached_provider_model_ids", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")):
+            with pytest.raises(UnscopedSecretError):
+                _prefetch_provider_models_parallel(["provider-a"])
 
     def test_swallows_exceptions(self):
         """A failing provider fetch doesn't raise — best-effort."""

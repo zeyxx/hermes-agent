@@ -281,7 +281,9 @@ def prewarm_picker_cache_async() -> Optional[_threading.Thread]:
     The first ``/model`` open (or the first after the 1h TTL) otherwise blocks ~1-2s on serial
     live ``/v1/models`` fetches. Fire-and-forget, at most once per process, fully
     exception-isolated. Returns the thread (for tests) or None if already warmed."""
+    from agent.secret_scope import UnscopedSecretError
     from hermes_cli.model_switch import list_authenticated_providers
+    import contextvars
     if _picker_prewarm_done.is_set():
         return None
     _picker_prewarm_done.set()
@@ -296,10 +298,13 @@ def prewarm_picker_cache_async() -> Optional[_threading.Thread]:
                 current_model=ctx.current_model, user_providers=ctx.user_providers,
                 custom_providers=ctx.custom_providers,
                 excluded_providers=ctx.excluded_providers or [])
+        except UnscopedSecretError:
+            logger.warning("Picker cache prewarm failed: missing profile scope")
         except Exception:
             logger.debug("picker cache prewarm failed", exc_info=True)
 
-    t = _threading.Thread(target=_warm, daemon=True, name="picker-cache-prewarm")
+    ctx = contextvars.copy_context()
+    t = _threading.Thread(target=lambda: ctx.run(_warm), daemon=True, name="picker-cache-prewarm")
     t.start()
     return t
 
@@ -335,16 +340,23 @@ def _prefetch_provider_models_parallel(provider_slugs: list[str]) -> None:
         return
 
     import concurrent.futures
+    import contextvars
+    from agent.secret_scope import UnscopedSecretError
+
     def _fetch_one(slug: str) -> None:
         try:
             cached_provider_model_ids(slug, force_refresh=True)
+        except UnscopedSecretError:
+            raise
         except Exception:
             pass  # best-effort; picker falls back to curated list
 
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(8, len(stale_slugs)), thread_name_prefix="model-cache-prefetch",
     ) as executor:
-        list(executor.map(_fetch_one, stale_slugs))
+        futures = [executor.submit(contextvars.copy_context().run, _fetch_one, slug) for slug in stale_slugs]
+        for future in futures:
+            future.result()
 
 
 def _any_env(env_vars, read_env=os.environ.get) -> bool:
@@ -1447,8 +1459,11 @@ def list_authenticated_providers(
     prefetch_slugs = ([] if (refresh or non_blocking_catalogs)
                       else _collect_authed_provider_slugs(data, b.curated, [*b.excluded, *b.expired]))
     if len(prefetch_slugs) > 3:
+        from agent.secret_scope import UnscopedSecretError
         try:
             _prefetch_provider_models_parallel(prefetch_slugs)
+        except UnscopedSecretError:
+            raise
         except Exception:
             pass  # best-effort; serial path still works
 

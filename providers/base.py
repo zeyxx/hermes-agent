@@ -686,7 +686,10 @@ class ProviderProfile:
 
     def setup_status(self, **kwargs: Any) -> dict[str, Any] | None:
         """External-process providers: ``{available, logged_in, plan, detail, login_command}`` from the
-        CLI itself so setup can gate on login. ``None`` = nothing to report beyond executable presence."""
+        CLI itself so setup can gate on login. Explicit ``None`` for ``available`` or ``logged_in`` means
+        unknown and stops setup without starting login; detail explains why. After login, an absent
+        ``available`` preserves legacy behavior, but ``logged_in`` must be known. A return value of
+        ``None`` means nothing to report beyond executable presence."""
         return None
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:

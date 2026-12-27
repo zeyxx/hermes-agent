@@ -21,6 +21,50 @@ def _reset_guard():
 
 
 
+def test_prewarm_carries_real_profile_scope(tmp_path):
+    from types import SimpleNamespace
+    from agent.secret_scope import get_secret, reset_multiplex_context, set_multiplex_context
+    from agent.runtime_scope import bind_state, scope_for_profile
+
+    _reset_guard()
+    seen = []
+    context = SimpleNamespace(current_provider="", current_base_url="", current_model="", user_providers={},
+                              custom_providers=[], excluded_providers=[])
+    token = set_multiplex_context(True)
+    try:
+        with bind_state(scope_for_profile(tmp_path / "a"), secrets={"DBUS_SESSION_BUS_ADDRESS": "unix:path=/profile-a"}, terminal=False), \
+             patch("hermes_cli.inventory.load_picker_context", return_value=context), \
+             patch.object(ms, "list_authenticated_providers", side_effect=lambda **kw: seen.append(get_secret("DBUS_SESSION_BUS_ADDRESS"))):
+            thread = model_switch_providers.prewarm_picker_cache_async()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+    finally:
+        reset_multiplex_context(token)
+        _reset_guard()
+    assert seen == ["unix:path=/profile-a"]
+
+
+def test_prewarm_reports_scope_error_without_detail():
+    from agent.secret_scope import UnscopedSecretError
+    from types import SimpleNamespace
+
+    _reset_guard()
+    context = SimpleNamespace(current_provider="", current_base_url="", current_model="", user_providers={},
+                              custom_providers=[], excluded_providers=[])
+    try:
+        with patch("hermes_cli.inventory.load_picker_context", return_value=context), \
+             patch.object(ms, "list_authenticated_providers", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS", "synthetic private detail")), \
+             patch.object(model_switch_providers.logger, "warning") as warning:
+            thread = model_switch_providers.prewarm_picker_cache_async()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        assert warning.call_count == 1
+        assert "scope" in str(warning.call_args).lower()
+        assert "synthetic private detail" not in str(warning.call_args)
+    finally:
+        _reset_guard()
+
+
 def test_prewarm_guard_is_once_per_process():
     """The process-level Event guard must make repeat calls no-ops so a
     long-lived process never leaks one OS thread per call."""

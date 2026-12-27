@@ -132,6 +132,7 @@ def process_env(keep: Sequence[str], manifest: "PluginManifest | None") -> dict[
     env = {key: base[key] for key in runtime if key in base}
     for name in names:
         value = get_secret(name)
-        if value is not None:
+        # A blank D-Bus address is not a usable session bus address.
+        if value is not None and not (name == "DBUS_SESSION_BUS_ADDRESS" and not value.strip()):
             env[name] = value
     return env

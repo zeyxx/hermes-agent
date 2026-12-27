@@ -50,6 +50,103 @@ def test_logged_out_without_tty_stops_with_login_instruction(capsys):
     assert not picked and "not logged in" in out and "claude auth login" in out
 
 
+def test_unknown_login_status_does_not_start_login(capsys):
+    status = {"available": True, "logged_in": None, "plan": "", "login_command": ["fake-login"],
+              "detail": "Provider status could not be determined."}
+    with patch("sys.stdin.isatty", return_value=True), patch("subprocess.run") as run:
+        picked, out = _run(_Profile(status, None), capsys)
+    assert not picked
+    assert status["detail"] in out
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [
+    {"available": None, "logged_in": None, "detail": ""},
+    {"logged_in": None, "detail": ""},
+    {"available": True, "detail": ""},
+])
+def test_unknown_initial_status_stops_with_explanation(capsys, status):
+    with patch("sys.stdin.isatty", return_value=True), patch("subprocess.run") as run:
+        picked, out = _run(_Profile(status, None), capsys)
+    assert not picked
+    assert "Provider status could not be determined" in out
+    run.assert_not_called()
+
+
+def test_post_login_accepts_legacy_status_without_available(capsys):
+    status = {"available": True, "logged_in": False, "login_command": ["fake-login"], "detail": "Sign-in required."}
+    profile = _Profile(status, None)
+    with patch.object(profile, "setup_status", side_effect=[status, {"logged_in": True}]), \
+         patch("sys.stdin.isatty", return_value=True), patch("subprocess.run"):
+        picked, _ = _run(profile, capsys)
+    assert picked.get("finished")
+
+
+def test_live_discovery_propagates_unscoped_error():
+    from agent.secret_scope import UnscopedSecretError
+
+    profile = _Profile(None, None)
+    with patch.object(profile, "discover_models", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")), \
+         patch.object(profile, "fetch_models") as fetch:
+        with pytest.raises(UnscopedSecretError):
+            flows._plugin_flow_live_rows(profile, "", "")
+    fetch.assert_not_called()
+
+
+def test_live_fetch_propagates_unscoped_error():
+    from agent.secret_scope import UnscopedSecretError
+
+    profile = _Profile(None, None)
+    with patch.object(profile, "fetch_models", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")):
+        with pytest.raises(UnscopedSecretError):
+            flows._plugin_flow_live_rows(profile, "", "")
+
+
+def test_validator_catalog_propagates_unscoped_error():
+    from agent.secret_scope import UnscopedSecretError
+    from hermes_cli import models_validate
+
+    with patch("hermes_cli.models.provider_model_ids", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")):
+        with pytest.raises(UnscopedSecretError):
+            models_validate._static_catalog("proc-provider")
+
+
+def test_catalog_propagates_unscoped_error():
+    from agent.secret_scope import UnscopedSecretError
+    from hermes_cli.models import _profile_live_catalog
+
+    profile = _Profile(None, None)
+    with patch("providers.get_provider_profile", return_value=profile), \
+         patch.object(profile, "fetch_models", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")):
+        with pytest.raises(UnscopedSecretError):
+            _profile_live_catalog(profile.name)
+
+
+def test_catalog_entrypoint_propagates_unscoped_error():
+    from agent.secret_scope import UnscopedSecretError
+    from hermes_cli import models
+
+    with patch.object(models, "_configured_relay_base_url", return_value=None), \
+         patch.object(models, "_catalog_fetcher", return_value=None), \
+         patch.object(models, "_profile_live_catalog", side_effect=UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")):
+        with pytest.raises(UnscopedSecretError):
+            models.provider_model_ids("proc-provider", force_refresh=True)
+
+
+def test_unknown_status_after_login_is_not_reported_as_auth_failure(capsys):
+    status = {"available": True, "logged_in": False, "plan": "", "login_command": ["fake-login"],
+              "detail": "Sign-in required."}
+    profile = _Profile(status, None)
+    unknown = {**status, "logged_in": None, "detail": "Provider status could not be determined."}
+    with patch.object(profile, "setup_status", side_effect=[status, unknown]), \
+         patch("sys.stdin.isatty", return_value=True), patch("subprocess.run"), \
+         patch.object(flows, "_note_setup_failure") as note:
+        picked, out = _run(profile, capsys)
+    assert not picked
+    assert unknown["detail"] in out
+    note.assert_not_called()
+
+
 def test_logged_in_lists_live_picker_with_notes(capsys):
     status = {"available": True, "logged_in": True, "plan": "Claude Pro", "login_command": ["claude", "auth", "login"], "detail": ""}
     live = [{"id": "claude-sonnet-5[1m]", "label": "Sonnet 5", "note": ""},
