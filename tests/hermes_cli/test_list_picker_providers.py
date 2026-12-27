@@ -12,6 +12,22 @@ def _disable_live_custom_provider_model_probe(monkeypatch):
     monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *_a, **_kw: None)
 
 
+def test_picker_propagates_unscoped_prefetch_error(monkeypatch):
+    from agent.secret_scope import UnscopedSecretError
+
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
+    monkeypatch.setattr(model_switch_providers, "expired_oauth_pools", dict)
+    monkeypatch.setattr(model_switch_providers, "_build_curated_lists", lambda *a, **k: {})
+    monkeypatch.setattr(model_switch_providers, "_collect_authed_provider_slugs", lambda *a: ["a", "b", "c", "d"])
+
+    def fail(_):
+        raise UnscopedSecretError("DBUS_SESSION_BUS_ADDRESS")
+
+    monkeypatch.setattr(model_switch_providers, "_prefetch_provider_models_parallel", fail)
+    with pytest.raises(UnscopedSecretError):
+        model_switch_providers.list_authenticated_providers()
+
+
 def test_current_custom_endpoint_passthrough_marks_current_row(monkeypatch):
     """Interactive picker should preserve current custom endpoint semantics."""
     monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)

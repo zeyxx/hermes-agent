@@ -394,10 +394,13 @@ def _validate_custom(req: _Request) -> dict[str, Any]:
 
 
 def _static_catalog(normalized: str) -> list[str]:
+    from agent.secret_scope import UnscopedSecretError
     from hermes_cli import models as _m
 
     try:
         return _m.provider_model_ids(normalized)
+    except UnscopedSecretError:
+        raise
     except Exception:
         return []
 

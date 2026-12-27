@@ -282,7 +282,7 @@ ProviderProfile.create_client(**client_kwargs: Any) -> Any | None
 
 ### ProviderProfile.setup_status [#provider-profile-setup-status]
 
-External-process providers: `{available, logged_in, plan, detail, login_command}` from the CLI itself so setup can gate on login. `None` = nothing to report beyond executable presence.
+External-process providers: `{available, logged_in, plan, detail, login_command}` from the CLI itself so setup can gate on login. A return value of `None` means nothing to report beyond executable presence. An explicit `None` for `available` or `logged_in` means the status is unknown: setup stops without starting login and displays `detail` (or a generic explanation). After an interactive login, an omitted `available` field retains the legacy behavior; `logged_in` must still be known.
 
 ```python
 ProviderProfile.setup_status(**kwargs: Any) -> dict[str, Any] | None
