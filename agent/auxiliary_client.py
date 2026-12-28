@@ -1545,23 +1545,177 @@ class _ChatShim:
         self.completions = adapter
 
 
+def _is_sync_chunk_stream(result: Any) -> bool:
+    """Whether a sync ``create()`` result is a chunk iterable the async path must adapt/close."""
+    return (
+        not hasattr(result, "choices")
+        and not inspect.isawaitable(result)
+        and hasattr(result, "__iter__")
+        and not isinstance(result, (str, bytes, bytearray, dict))
+    )
+
+
+def _close_sync_chunk_stream(result: Any) -> None:
+    """Best-effort close of a sync chunk stream; callers run this off-loop."""
+    if not _is_sync_chunk_stream(result):
+        return
+    close = getattr(result, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            logger.debug("Auxiliary sync chunk stream close failed", exc_info=True)
+
+
+def _close_sync_chunk_stream_in_thread(result: Any) -> None:
+    """Close an already-abandoned sync stream off-loop without making the caller await it."""
+    if not _is_sync_chunk_stream(result) or not callable(getattr(result, "close", None)):
+        return
+    threading.Thread(
+        target=_close_sync_chunk_stream, args=(result,),
+        name="hermes-aux-sync-stream-close", daemon=True,
+    ).start()
+
+
+async def _await_sync_create(create: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """Await one sync ``create()`` off-loop; a stream returned after cancellation is closed once.
+
+    Cancellation returns immediately: the worker keeps a late result (or error) to itself and
+    closes a sync chunk stream it produced after the caller was already gone.
+    """
+    import asyncio
+
+    lock = threading.Lock()
+    state: dict[str, Any] = {"abandoned": False, "result": None, "error": None}
+
+    def _run() -> None:
+        try:
+            result = create(**kwargs)
+        except BaseException as exc:
+            with lock:
+                abandoned = state["abandoned"]
+                if not abandoned:
+                    state["error"] = exc
+            if abandoned:
+                logger.debug("Auxiliary sync create failed after cancellation: %r", exc)
+            return
+        with lock:
+            abandoned = state["abandoned"]
+            if not abandoned:
+                state["result"] = result
+        if abandoned:
+            _close_sync_chunk_stream(result)
+
+    try:
+        await asyncio.to_thread(_run)
+    except asyncio.CancelledError:
+        with lock:
+            state["abandoned"] = True
+            late_result = state["result"]
+            state["result"] = None
+            late_error = state["error"]
+            state["error"] = None
+        if late_result is not None:
+            _close_sync_chunk_stream_in_thread(late_result)
+        if late_error is not None:
+            logger.debug("Auxiliary sync create failed after cancellation: %r", late_error)
+        raise
+    if state["error"] is not None:
+        raise state["error"]
+    return state["result"]
+
+
 async def _async_iter_sync_chunks(sync_iterable: Any):
-    """Iterate sync chunk streams off-loop so blocking generators do not stall the event loop."""
+    """Iterate sync chunk streams off-loop so blocking generators do not stall the event loop.
+
+    ``next()`` and ``close()`` never run concurrently: when the caller cancels while a ``next()``
+    call is still in flight, that worker closes the iterator exactly once as soon as the call
+    returns (or raises) instead of racing it from the loop. All closes run off-loop.
+    """
     import asyncio
 
     it = iter(sync_iterable)
-    _sentinel = object()
+    sentinel = object()
+    lock = threading.Lock()
+    close = getattr(it, "close", None)
+    state = {"in_next": False, "closed": False, "close_after_next": False}
+
+    def _close_once() -> None:
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception:
+            logger.debug("Auxiliary sync chunk stream close failed", exc_info=True)
+
+    def _finish_next(outcome: tuple[str, Any]) -> tuple[str, Any]:
+        with lock:
+            state["in_next"] = False
+            deferred = state["close_after_next"] and not state["closed"]
+            if deferred:
+                state["close_after_next"] = False
+                state["closed"] = True
+        if not deferred:
+            return outcome
+        _close_once()
+        return ("end", None)
+
+    def _advance() -> tuple[str, Any]:
+        with lock:
+            if state["closed"] or state["close_after_next"]:
+                return ("end", None)
+            state["in_next"] = True
+        try:
+            chunk = next(it, sentinel)
+        except BaseException as exc:
+            return _finish_next(("error", exc))
+        if chunk is sentinel:
+            return _finish_next(("end", None))
+        return _finish_next(("chunk", chunk))
+
+    def _claim_close() -> bool:
+        """Claim the single close when no next() is in flight; else defer it to the worker."""
+        with lock:
+            if state["closed"]:
+                return False
+            if state["in_next"]:
+                state["close_after_next"] = True
+                return False
+            state["closed"] = True
+        return True
+
     try:
         while True:
-            chunk = await asyncio.to_thread(next, it, _sentinel)
-            if chunk is _sentinel:
+            kind, value = await asyncio.to_thread(_advance)
+            if kind == "error":
+                raise value
+            if kind == "end":
                 return
-            yield chunk
+            yield value
+    except asyncio.CancelledError:
+        # Caller cancellation must return promptly: never wait for the blocked next(), and
+        # never close() on the event loop.
+        if _claim_close() and callable(close):
+            threading.Thread(
+                target=_close_once, name="hermes-aux-sync-stream-close", daemon=True,
+            ).start()
+        raise
     finally:
-        close = getattr(it, "close", None)
-        if callable(close):
-            with contextlib.suppress(Exception):
-                close()
+        if _claim_close() and callable(close):
+            loop = asyncio.get_running_loop()
+            ctx = contextvars.copy_context()
+            close_future = loop.run_in_executor(None, ctx.run, _close_once)
+            try:
+                await asyncio.shield(close_future)
+            except asyncio.CancelledError:
+                # The caller is gone: do not cancel the queued close; keep it running and
+                # observe its outcome so a late failure is not an unretrieved future exception.
+                def _consume(completed_future) -> None:
+                    with contextlib.suppress(BaseException):
+                        completed_future.exception()
+
+                close_future.add_done_callback(_consume)
+                raise
 
 
 class _AsyncCompletionsAdapter:
@@ -1571,14 +1725,8 @@ class _AsyncCompletionsAdapter:
         self._sync = sync_adapter
 
     async def create(self, **kwargs) -> Any:
-        import asyncio
-        result = await asyncio.to_thread(self._sync.create, **kwargs)
-        if (
-            not hasattr(result, "choices")
-            and not inspect.isawaitable(result)
-            and hasattr(result, "__iter__")
-            and not isinstance(result, (str, bytes, bytearray, dict))
-        ):
+        result = await _await_sync_create(self._sync.create, kwargs)
+        if _is_sync_chunk_stream(result):
             return _async_iter_sync_chunks(result)
         return result
 
@@ -7098,12 +7246,10 @@ def _sync_chunks_to_async(chunks: Any):
 
 async def _await_chat_create(client, kwargs):
     """Await a chat completion create() that may be async or sync (ACP opt-out clients)."""
-    import asyncio
-
     create = client.chat.completions.create
     if inspect.iscoroutinefunction(create):
         return await create(**kwargs)
-    result = await asyncio.to_thread(create, **kwargs)
+    result = await _await_sync_create(create, kwargs)
     if inspect.isawaitable(result):
         return await result
     return result
