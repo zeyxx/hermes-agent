@@ -1545,6 +1545,25 @@ class _ChatShim:
         self.completions = adapter
 
 
+async def _async_iter_sync_chunks(sync_iterable: Any):
+    """Iterate sync chunk streams off-loop so blocking generators do not stall the event loop."""
+    import asyncio
+
+    it = iter(sync_iterable)
+    _sentinel = object()
+    try:
+        while True:
+            chunk = await asyncio.to_thread(next, it, _sentinel)
+            if chunk is _sentinel:
+                return
+            yield chunk
+    finally:
+        close = getattr(it, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                close()
+
+
 class _AsyncCompletionsAdapter:
     """Async adapter: runs the sync adapter's ``create`` via asyncio.to_thread()."""
 
@@ -1553,7 +1572,15 @@ class _AsyncCompletionsAdapter:
 
     async def create(self, **kwargs) -> Any:
         import asyncio
-        return await asyncio.to_thread(self._sync.create, **kwargs)
+        result = await asyncio.to_thread(self._sync.create, **kwargs)
+        if (
+            not hasattr(result, "choices")
+            and not inspect.isawaitable(result)
+            and hasattr(result, "__iter__")
+            and not isinstance(result, (str, bytes, bytearray, dict))
+        ):
+            return _async_iter_sync_chunks(result)
+        return result
 
 
 class _AsyncAuxiliaryClientBase:
@@ -7062,18 +7089,38 @@ async def _acreate_with_progress(
         return await _adispatch_chat(client, kwargs, task, force_stream, provider, clock)
 
 
+def _sync_chunks_to_async(chunks: Any):
+    """Adapt a sync chunk iterable to async iteration for ACP/opt-out sync clients."""
+    if hasattr(chunks, "__aiter__"):
+        return chunks
+    return _async_iter_sync_chunks(chunks)
+
+
+async def _await_chat_create(client, kwargs):
+    """Await a chat completion create() that may be async or sync (ACP opt-out clients)."""
+    import asyncio
+
+    create = client.chat.completions.create
+    if inspect.iscoroutinefunction(create):
+        return await create(**kwargs)
+    result = await asyncio.to_thread(create, **kwargs)
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
 async def _adispatch_chat(client, kwargs, task, force_stream, provider, clock):
     kwargs = bypass_chat_sdk_request_transform(kwargs, client)
     _notify_aux_dispatch()
     # Same contract as the sync twin (#114938): dispatch alone is not progress.
     if (not _aux_progress_active() and not force_stream) or _async_client_streams_internally(client):
-        response = await client.chat.completions.create(**kwargs)
+        response = await _await_chat_create(client, kwargs)
         if not _async_client_streams_internally(client):
             _notify_aux_provider_response()
         return response
     stream_kwargs, model, total_ceiling = _stream_request_plan(kwargs, client)
     try:
-        chunks = await client.chat.completions.create(**stream_kwargs)
+        chunks = await _await_chat_create(client, stream_kwargs)
     except Exception as exc:
         # Only a rejected stream NEGOTIATION falls back to a plain call (mirrors the sync wrapper); a
         # failure mid-consumption below reaches the classified recovery ladder instead of silently
@@ -7088,13 +7135,14 @@ async def _adispatch_chat(client, kwargs, task, force_stream, provider, clock):
         chunks = _STREAM_REJECTED
     if chunks is _STREAM_REJECTED:
         _notify_aux_dispatch()
-        response = await client.chat.completions.create(**kwargs)
+        response = await _await_chat_create(client, kwargs)
         _notify_aux_provider_response()
         return response
     if hasattr(chunks, "choices"):  # shims may hand back a complete response despite stream=True
         _notify_aux_provider_response()
         return chunks
-    return await _aggregate_chat_stream_async(chunks, model=model, total_ceiling=total_ceiling, clock=clock)
+    return await _aggregate_chat_stream_async(
+        _sync_chunks_to_async(chunks), model=model, total_ceiling=total_ceiling, clock=clock)
 
 
 # Shared request head + recovery ladder for call_llm / async_call_llm: the entry points differ

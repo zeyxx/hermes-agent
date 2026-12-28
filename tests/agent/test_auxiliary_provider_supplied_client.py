@@ -112,3 +112,47 @@ def test_profile_without_a_client_falls_back_to_the_standard_client(registered, 
     # A raising plugin can only fail to provide a client, never break auxiliary resolution.
     assert isinstance(client, OpenAI)
     assert model == "probe-model"
+
+
+def test_sync_opt_out_client_awaitable_on_async_auxiliary_dispatch(registered):
+    """ACP-style sync create() opt-out clients must work on async auxiliary dispatch (#112)."""
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    from agent.auxiliary_client import _adispatch_chat, resolve_provider_client
+
+    class _SyncACPStyleClient:
+        HERMES_SKIP_TRANSPORT_WRAP = True
+        HERMES_SKIP_ASYNC_WRAP = True
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="ok", tool_calls=None),
+                    finish_reason="stop",
+                )],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                model=kwargs.get("model", "probe-model"),
+            )
+
+    class _SyncACPProfile(ProviderProfile):
+        def create_client(self, **kwargs):
+            return _SyncACPStyleClient(**kwargs)
+
+    registered(_probe_profile(_SyncACPProfile, "aux-seam-acp-sync"))
+    client, model = resolve_provider_client("aux-seam-acp-sync", "probe-model", async_mode=True)
+
+    response = asyncio.run(_adispatch_chat(
+        client,
+        {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        task="background_command",
+        force_stream=False,
+        provider="aux-seam-acp-sync",
+        clock=time.monotonic,
+    ))
+    assert response.choices[0].message.content == "ok"
