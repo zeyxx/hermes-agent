@@ -62,6 +62,36 @@ _ACP_SESSION_IDLE_TTL_SECONDS = 300.0
 _ACP_MAX_IDLE_SESSIONS = 2
 # ACP JSON-RPC error code meaning "authentication required" (the agent CLI is not signed in).
 _ACP_AUTH_REQUIRED = -32000
+
+
+class ACPPromptTooLargeError(RuntimeError):
+    """Raised before ``session/prompt`` when the rendered prompt exceeds ``max_prompt_bytes``."""
+
+    def __init__(self, prompt_bytes: int, max_prompt_bytes: int) -> None:
+        self.prompt_bytes = int(prompt_bytes)
+        self.max_prompt_bytes = int(max_prompt_bytes)
+        super().__init__(
+            f"ACP prompt payload too large: {self.prompt_bytes} bytes exceeds "
+            f"{self.max_prompt_bytes} bytes limit"
+        )
+
+
+def _validate_max_prompt_bytes(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("ACP max_prompt_bytes must be a positive integer or None")
+    return value
+
+
+def _check_prompt_byte_limit(prompt_text: str, max_prompt_bytes: int | None) -> None:
+    if max_prompt_bytes is None:
+        return
+    prompt_bytes = len(prompt_text.encode("utf-8"))
+    if prompt_bytes > max_prompt_bytes:
+        raise ACPPromptTooLargeError(prompt_bytes, max_prompt_bytes)
+
+
 _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool", "context": "Context"}
 # Probe verdicts per binary path (~50ms --help paid once per process). Only definitive
 # True/False is cached, so a CLI installed mid-session is picked up.
@@ -1134,6 +1164,7 @@ class ACPClient:
         select_model: bool = True, timeout_cap: float | None = None,
         mcp_bridge: bool = False, session_meta: Mapping[str, Any] | None = None,
         bridge_tool_timeout: float = 170.0, bridge_workspace_files: Mapping[str, str] | None = None,
+        max_prompt_bytes: int | None = None,
         bridge_image_encoding: str = "image",
         **_: Any,
     ):
@@ -1145,6 +1176,7 @@ class ACPClient:
         self._mcp_bridge = bool(mcp_bridge)
         self._session_meta = dict(session_meta or {})
         self._bridge_tool_timeout = max(1.0, float(bridge_tool_timeout))
+        self._max_prompt_bytes = _validate_max_prompt_bytes(max_prompt_bytes)
         if bridge_image_encoding not in BRIDGE_IMAGE_ENCODINGS:
             raise ValueError(
                 f"ACP bridge_image_encoding must be one of {sorted(BRIDGE_IMAGE_ENCODINGS)}, "
@@ -1232,6 +1264,7 @@ class ACPClient:
             return self._create_bridge_chat_completion(
                 model=model, messages=messages or [], seconds=seconds, tools=tools, tool_choice=tool_choice, stream=stream)
         prompt_text = _format_messages_as_prompt(messages or [], model=model, tools=tools, tool_choice=tool_choice)
+        _check_prompt_byte_limit(prompt_text, self._max_prompt_bytes)
         if stream and self._can_stream_prompt():
             return self._stream_chat_completion(
                 prompt_text=prompt_text, model=model, timeout_seconds=seconds)
@@ -1263,6 +1296,9 @@ class ACPClient:
             turn.deliver_results(messages)
             turn.session.deadline = max(turn.session.deadline, time.monotonic() + seconds)
         else:
+            rendered_text = _format_messages_as_prompt(
+                messages, model=model, tools=tools, tool_choice=tool_choice, bridge_mode=True)
+            _check_prompt_byte_limit(rendered_text, self._max_prompt_bytes)
             effective_tools = mcp_tools_from_request(tools, tool_choice)
             sess = self._acquire_bridge_session(seconds, effective_tools)
             turn = None
@@ -1270,7 +1306,8 @@ class ACPClient:
                 self._apply_model_selection(sess.session, sess.request, model)
                 self._apply_session_mode(sess.session, sess.request)
                 self._apply_thought_level(sess.session, sess.request)
-                prompt_blocks = self._bridge_prompt_blocks(sess, messages, model, tools, tool_choice)
+                prompt_blocks = self._bridge_prompt_blocks(
+                    sess, messages, model, tools, tool_choice, rendered_text=rendered_text)
                 turn = _BridgeTurn(self, sess, timeout_seconds=seconds)
                 with self._bridge_turns_lock:
                     self._bridge_turns.append(turn)
@@ -1289,9 +1326,14 @@ class ACPClient:
     def _bridge_prompt_blocks(
         self, session: _ACPSession, messages: list[dict[str, Any]], model: str | None,
         tools: list[dict[str, Any]] | None, tool_choice: Any,
+        *, rendered_text: str | None = None,
     ) -> list[dict[str, Any]]:
-        text = _format_messages_as_prompt(
-            messages, model=model, tools=tools, tool_choice=tool_choice, bridge_mode=True)
+        text = (
+            rendered_text
+            if rendered_text is not None
+            else _format_messages_as_prompt(
+                messages, model=model, tools=tools, tool_choice=tool_choice, bridge_mode=True)
+        )
         capabilities = session.agent_capabilities.get("promptCapabilities")
         capabilities = capabilities if isinstance(capabilities, dict) else {}
         last_user = next(
@@ -1304,6 +1346,7 @@ class ACPClient:
         )
         if notes:
             text += "\n\n" + "\n".join(notes)
+        _check_prompt_byte_limit(text, self._max_prompt_bytes)
         return [{"type": "text", "text": text}, *media_blocks]
 
     def _find_bridge_turn(self, messages: list[dict[str, Any]]) -> _BridgeTurn | None:

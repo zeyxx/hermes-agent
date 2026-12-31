@@ -1138,6 +1138,8 @@ def _by_error_code(c: _Ctx) -> Optional[Verdict]:
 
 def _by_message(c: _Ctx) -> Optional[Verdict]:
     """Message patterns when no status settled it; usage limits use the same rules as 402."""
+    if c.error_type == "ACPPromptTooLargeError" and hasattr(c.error, "max_prompt_bytes"):
+        return _V_PAYLOAD_TOO_LARGE
     size_text = _RESPONSE_SIZE.sub(" ", c.msg)
     head = _first_match(size_text, _MESSAGE_HEAD_RULES)
     if head is not None:
