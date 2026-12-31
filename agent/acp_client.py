@@ -35,6 +35,7 @@ from types import SimpleNamespace
 from typing import IO, Any, cast
 
 from agent.acp_mcp_bridge import (
+    BRIDGE_IMAGE_ENCODINGS,
     ParkedCall,
     ParkedMcpServer,
     expand_session_meta,
@@ -748,7 +749,11 @@ class _ACPSession:
         self.agent_capabilities: dict[str, Any] = {}
         if bridge_tools is not None:
             self.allow_file_requests = False
-            self.bridge = ParkedMcpServer(bridge_tools, tool_timeout=client._bridge_tool_timeout)
+            self.bridge = ParkedMcpServer(
+                bridge_tools,
+                tool_timeout=client._bridge_tool_timeout,
+                image_encoding=client._bridge_image_encoding,
+            )
             self.bridge.start()
             self.bridge_signature = tools_signature(bridge_tools)
         self._closed = False
@@ -1129,6 +1134,7 @@ class ACPClient:
         select_model: bool = True, timeout_cap: float | None = None,
         mcp_bridge: bool = False, session_meta: Mapping[str, Any] | None = None,
         bridge_tool_timeout: float = 170.0, bridge_workspace_files: Mapping[str, str] | None = None,
+        bridge_image_encoding: str = "image",
         **_: Any,
     ):
         self.api_key, self.base_url = api_key or self.placeholder_model, base_url or self.marker_base_url
@@ -1139,6 +1145,12 @@ class ACPClient:
         self._mcp_bridge = bool(mcp_bridge)
         self._session_meta = dict(session_meta or {})
         self._bridge_tool_timeout = max(1.0, float(bridge_tool_timeout))
+        if bridge_image_encoding not in BRIDGE_IMAGE_ENCODINGS:
+            raise ValueError(
+                f"ACP bridge_image_encoding must be one of {sorted(BRIDGE_IMAGE_ENCODINGS)}, "
+                f"got {bridge_image_encoding!r}"
+            )
+        self._bridge_image_encoding = bridge_image_encoding
         if bridge_workspace_files is None:
             self._bridge_workspace_files: dict[str, str] = {}
         elif not isinstance(bridge_workspace_files, Mapping):

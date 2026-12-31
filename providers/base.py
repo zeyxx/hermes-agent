@@ -681,6 +681,7 @@ class ProviderProfile:
                 client_kwargs["session_meta"] = self.acp_options.session_meta
                 client_kwargs["bridge_tool_timeout"] = self.acp_options.bridge_tool_timeout
                 client_kwargs["bridge_workspace_files"] = self.acp_options.bridge_workspace_files
+                client_kwargs["bridge_image_encoding"] = self.acp_options.bridge_image_encoding
             return ACPClient(**client_kwargs)
         return None
 

@@ -115,6 +115,7 @@ class AcpOptions:
     session_meta: Mapping[str, Any] = field(default_factory=dict)
     bridge_tool_timeout: float = 170.0
     bridge_workspace_files: Mapping[str, str] = field(default_factory=dict)
+    bridge_image_encoding: str = "image"
 
     def __post_init__(self) -> None:
         if self.timeout is not None and (not math.isfinite(self.timeout) or self.timeout <= 0):
@@ -135,6 +136,10 @@ class AcpOptions:
                 raise ValueError(f"ACP bridge workspace path must stay inside the session workspace: {rel!r}")
         if not math.isfinite(self.bridge_tool_timeout) or self.bridge_tool_timeout <= 0:
             raise ValueError("An ACP bridge tool timeout must be finite and positive")
+        if self.bridge_image_encoding not in ("image", "embedded_resource"):
+            raise ValueError(
+                f"ACP bridge_image_encoding must be 'image' or 'embedded_resource', got {self.bridge_image_encoding!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
