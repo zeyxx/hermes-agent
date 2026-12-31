@@ -38,6 +38,13 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DATA_URL_RE = re.compile(r"^data:([a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+);base64,(.*)$", re.DOTALL)
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
 _AUDIO_PART_TYPES = frozenset({"audio", "input_audio"})
+BRIDGE_IMAGE_ENCODINGS = frozenset({"image", "embedded_resource"})
+_IMAGE_MIME_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
 
 # ── tool schema conversion ───────────────────────────────────────────────────────────────────
 
@@ -153,7 +160,12 @@ class ParkedMcpServer:
         *,
         on_call: Callable[[ParkedCall], None] | None = None,
         tool_timeout: float = _DEFAULT_TOOL_TIMEOUT_SECONDS,
+        image_encoding: str = "image",
     ) -> None:
+        if image_encoding not in BRIDGE_IMAGE_ENCODINGS:
+            raise ValueError(
+                f"ACP bridge image_encoding must be one of {sorted(BRIDGE_IMAGE_ENCODINGS)}, got {image_encoding!r}"
+            )
         self.server_name = f"hermes-tools-{secrets.token_hex(4)}"
         self._token = secrets.token_urlsafe(32)
         self._path = f"/mcp/{secrets.token_urlsafe(12)}"
@@ -163,6 +175,7 @@ class ParkedMcpServer:
         self._approved_call_ids: set[str] = set()
         self._known_call_ids: set[str] = set()
         self._tool_timeout = max(1.0, float(tool_timeout))
+        self._image_encoding = image_encoding
         self._lock = threading.Lock()
         self._live: set[ParkedCall] = set()
         self._retired = False
@@ -360,7 +373,9 @@ class ParkedMcpServer:
             if not call.wait(self._tool_timeout):
                 call.fail(f"Hermes tool call did not return within {self._tool_timeout:g}s.")
             text, is_error, images = call.result()
-            return _tool_result(req_id, text, is_error=is_error, images=images)
+            return _tool_result(
+                req_id, text, is_error=is_error, images=images, image_encoding=self._image_encoding,
+            )
         except Exception as exc:  # health: allow BLE001 -- a bridge failure must answer the agent, not wedge it
             return _tool_result(req_id, f"Hermes MCP bridge error: {exc}", is_error=True)
         finally:
@@ -374,16 +389,32 @@ def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 def _tool_result(
     req_id: Any, text: str, *, is_error: bool = False, images: list[tuple[str, str]] | None = None,
+    image_encoding: str = "image",
 ) -> dict[str, Any]:
+    if image_encoding not in BRIDGE_IMAGE_ENCODINGS:
+        raise ValueError(
+            f"ACP bridge image_encoding must be one of {sorted(BRIDGE_IMAGE_ENCODINGS)}, got {image_encoding!r}"
+        )
     encoded = text.encode("utf-8")
     if len(encoded) > _MAX_TOOL_RESULT_TEXT_BYTES:
         text = encoded[:_MAX_TOOL_RESULT_TEXT_BYTES].decode("utf-8", "replace")
         text += f"\n[truncated {len(encoded) - _MAX_TOOL_RESULT_TEXT_BYTES} bytes]"
     content: list[dict[str, Any]] = [{"type": "text", "text": text}]
-    for mime, data in list(images or [])[:_MAX_TOOL_RESULT_IMAGES]:
+    for idx, (mime, data) in enumerate(list(images or [])[:_MAX_TOOL_RESULT_IMAGES], start=1):
         if len(data.encode("ascii", "ignore")) > _MAX_TOOL_RESULT_IMAGE_BYTES:
             continue
-        content.append({"type": "image", "mimeType": mime, "data": data})
+        if image_encoding == "embedded_resource":
+            ext = _IMAGE_MIME_EXTENSIONS.get(mime, "bin")
+            content.append({
+                "type": "resource",
+                "resource": {
+                    "uri": f"hermes://tool-result/{req_id}/image-{idx}.{ext}",
+                    "mimeType": mime,
+                    "blob": data,
+                },
+            })
+        else:
+            content.append({"type": "image", "mimeType": mime, "data": data})
     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": bool(is_error)}}
 
 

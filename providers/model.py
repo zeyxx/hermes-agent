@@ -116,6 +116,7 @@ class AcpOptions:
     bridge_tool_timeout: float = 170.0
     bridge_workspace_files: Mapping[str, str] = field(default_factory=dict)
     max_prompt_bytes: int | None = None
+    bridge_image_encoding: str = "image"
 
     def __post_init__(self) -> None:
         if self.timeout is not None and (not math.isfinite(self.timeout) or self.timeout <= 0):
@@ -142,6 +143,10 @@ class AcpOptions:
             or self.max_prompt_bytes <= 0
         ):
             raise ValueError("ACP max_prompt_bytes must be a positive integer or None")
+        if self.bridge_image_encoding not in ("image", "embedded_resource"):
+            raise ValueError(
+                f"ACP bridge_image_encoding must be 'image' or 'embedded_resource', got {self.bridge_image_encoding!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)

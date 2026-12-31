@@ -682,6 +682,7 @@ class ProviderProfile:
                 client_kwargs["bridge_tool_timeout"] = self.acp_options.bridge_tool_timeout
                 client_kwargs["bridge_workspace_files"] = self.acp_options.bridge_workspace_files
                 client_kwargs["max_prompt_bytes"] = self.acp_options.max_prompt_bytes
+                client_kwargs["bridge_image_encoding"] = self.acp_options.bridge_image_encoding
             return ACPClient(**client_kwargs)
         return None
 
