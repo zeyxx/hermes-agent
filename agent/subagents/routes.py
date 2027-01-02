@@ -48,6 +48,7 @@ class TaskRoute:
     # with the parent's: narrowing only). Inspired by Muse Code's custom agent definitions (prompt + tools).
     instructions: Optional[str] = None
     toolsets: Optional[list[str]] = None
+    review_only: bool = False
 
     def report(self) -> Optional[dict[str, Any]]:
         """The ``route`` a backend-routed task's result carries (None for the default backend's unlabelled route)."""
@@ -358,6 +359,38 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
         raise DelegationRouteError(f"Task {index}: delegation backend '{provider.name}' failed: {exc}") from exc
 
 
+def _review_route(config: Mapping[str, Any], task: Mapping[str, Any], route: dict[str, Any],
+                  parent_agent: Any, backend: str) -> Optional[TaskRoute]:
+    """Only a trusted opt-in can make an empty cap a one-shot, text-only child."""
+    names = config.get("acp_review_routes", [])
+    if not isinstance(names, list) or not all(isinstance(n, str) and n.strip() == n and n for n in names):
+        raise DelegationRouteError("delegation.acp_review_routes must be a list of option names.")
+    option, label = task.get("option"), route.get("label")
+    if option not in names and label not in names:
+        return None
+    if option != label or not isinstance(task.get("goal"), str) or not task["goal"].strip():
+        raise DelegationRouteError("An ACP review requires an explicit matching option and text goal.")
+    if (task.get("context") is not None and not isinstance(task["context"], str)) or any(
+        task.get(k) is not None for k in ("images", "output_schema", "toolsets")
+    ):
+        raise DelegationRouteError("An ACP review accepts only a text goal and optional text context.")
+    provider, model = route.get("provider"), route.get("model")
+    allowed = {"label", "provider", "model", "toolsets", "fallback_providers"}
+    if (not isinstance(provider, str) or provider.lower() == "auto" or not isinstance(model, str)
+            or not all(pin.strip() == pin and 0 < len(pin) <= 256 for pin in (provider, model))
+            or route.get("toolsets") != [] or route.get("fallback_providers") != []
+            or any(v is not None for k, v in route.items() if k not in allowed)):
+        raise DelegationRouteError("Pin the review provider and model, toolsets: [] and fallback_providers: [] only.")
+    # Do not let a label-free credential cache entry or inherited fallback turn this into an ordinary route.
+    try:
+        creds = _resolve_delegation_credentials(route, parent_agent)
+    except ValueError:
+        raise DelegationRouteError("The pinned ACP review provider could not be resolved.") from None
+    if (creds.get("provider"), creds.get("model")) != (provider, model) or not creds.get("command"):
+        raise DelegationRouteError("The resolved transport does not match the pinned ACP review route.")
+    return TaskRoute(creds, route, label=label, backend=backend, toolsets=[], review_only=True)
+
+
 def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, Any], parent_agent: Any,
                         ) -> tuple[list[TaskRoute], Optional[str]]:
     """One :class:`TaskRoute` per task from the backend the session's ``delegate_task`` was built from (else
@@ -380,7 +413,9 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
             route = _route_one(provider, declared, i, task, config, context)
             _check_backend_effort(i, route, config)
             request = {name: task[name] for name in declared if task.get(name) is not None}
-            task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
+            task_route = _review_route(config, task, route, parent_agent, provider.name)
+            if task_route is None:
+                task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
             if task_route.toolsets:
                 from agent.subagents.toolsets import route_cap_error
                 if cap_error := route_cap_error(parent_agent, task_route.toolsets):

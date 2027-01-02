@@ -55,6 +55,7 @@ from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
 from agent.subagents.resumable import refused_start
+from agent.subagents.review import bind_review
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools, child_role,
@@ -236,6 +237,7 @@ def _build_child_agent(
     override_service_tier: Optional[str] = None,  # a route's checked speed tier (agent/subagents/tuning.py)
     route_instructions: Optional[str] = None,  # a route's standing instructions (system prompt addendum)
     route_toolsets: Optional[list[str]] = None,  # a route's toolset cap, used when no explicit toolsets are given
+    review_only: bool = False,
     # action='continue' rebuilds a finished child under its own id and session (agent/subagents/continuation.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
@@ -257,8 +259,9 @@ def _build_child_agent(
     # the delegation toolset itself. A continued child's saved toolsets (the only other explicit list) carry
     # delegation exactly when it was an orchestrator, so the same rule keeps a capped leaf a leaf on continue.
     # route_cap_error judges a cap with the same rule (agent/subagents/toolsets.py::child_role).
-    effective_role = child_role(toolsets or route_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
-                                child_depth=child_depth, max_spawn=max_spawn)
+    effective_role = "leaf" if review_only else child_role(
+        toolsets or route_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
+        child_depth=child_depth, max_spawn=max_spawn)
 
     # One subagent_id shared by the progress callback, spawn_requested event and
     # the live registry; parent_id is set when THIS parent is itself a subagent.
@@ -269,18 +272,20 @@ def _build_child_agent(
     # global. Only fallback policy follows the owner of a per-call route such
     # as auxiliary.review.
     delegation_cfg = delegate_tool_config._load_config()
-    # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
-    # already refused per task in resolve_task_routes (route_cap_error).
-    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
-        parent_agent, toolsets or route_toolsets, effective_role)
-    child_prompt = _build_child_system_prompt(
-        workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
-        max_spawn_depth=max_spawn, child_depth=child_depth,
-    )
+    if review_only:
+        # Empty lists normally mean inheritance here. Never run a review through that resolver.
+        child_toolsets, child_disabled_toolsets, child_prompt = [], [], ""
+    else:
+        child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
+            parent_agent, toolsets or route_toolsets, effective_role)
+        child_prompt = _build_child_system_prompt(
+            workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
+            max_spawn_depth=max_spawn, child_depth=child_depth,
+        )
     if route_instructions:
         child_prompt += f"\n\nSTANDING INSTRUCTIONS FOR THIS SUBAGENT:\n{route_instructions}"
-    parent_api_key = getattr(parent_agent, "api_key", None)
-    if (not parent_api_key) and hasattr(parent_agent, "_client_kwargs"):
+    parent_api_key = None if review_only else getattr(parent_agent, "api_key", None)
+    if not review_only and (not parent_api_key) and hasattr(parent_agent, "_client_kwargs"):
         parent_api_key = parent_agent._client_kwargs.get("api_key")
 
     # Shared ref: session_id once the child exists, delegation_id once
@@ -327,11 +332,12 @@ def _build_child_agent(
         with delegated_child_context():
             try:
                 child = AIAgent(
-                    **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
+                    **rt, max_iterations=max_iterations,
+                    prefill_messages=None if review_only else getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
                     side_agent=True,
-                    skip_context_files=True, skip_memory=not child_checkpoint_required,
+                    skip_context_files=True, skip_memory=review_only or not child_checkpoint_required,
                     memory_agent_context="subagent", clarify_callback=None,
                     thinking_callback=(
                         (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
@@ -356,13 +362,13 @@ def _build_child_agent(
                 raise
         # Shared pool lets children rotate credentials on rate limits. A profile child loads ITS profile's pool
         # (inside the scope) and never shares the launching parent's.
-        child_pool = _resolve_child_credential_pool(
+        child_pool = None if review_only else _resolve_child_credential_pool(
             rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
             effective_requested_provider=rt.get("requested_provider"),
         )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
-    child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
+    child._launch_api_key = None if review_only else getattr(parent_agent, "_launch_api_key", None)
     _apply_child_cache_ttl(child)
     if child_session_db is not None:
         child._owns_session_db = True  # released by the child's close(), never by the parent
@@ -394,7 +400,9 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
-    child._delegate_resume = {  # for action='continue'
+    if review_only:
+        bind_review(child, parent_sid, override_provider, model)
+    child._delegate_resume = None if review_only else {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
     }
@@ -517,6 +525,7 @@ def _route_overrides(route: Any) -> dict[str, Any]:
         **_credential_overrides(route.creds, route.routing_cfg),
         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
         "route_instructions": getattr(route, "instructions", None), "route_toolsets": getattr(route, "toolsets", None),
+        **({"review_only": True} if getattr(route, "review_only", False) is True else {}),
     }
 
 
@@ -547,6 +556,10 @@ def _build_children(
         _task_schema = task_schemas[i] if i < len(task_schemas) else None
         _child_context = t.get("context")
         try:
+            if getattr(route, "review_only", False) is True and (
+                rebuild is not None or _task_schema is not None or (task_images and i < len(task_images) and task_images[i])
+            ):
+                raise ValueError("An ACP review cannot be resumed or use an output schema or images.")
             if _task_schema is not None:
                 _child_context = append_output_contract(_child_context, _task_schema)
             child = _build_child_preserving_parent_tools(
