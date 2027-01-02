@@ -114,6 +114,8 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
     route = getattr(child, "_delegate_route", None)
     if not isinstance(route, dict):
         return None
+    if isinstance(getattr(child, "_delegate_review", None), tuple):
+        return {**route, "requested_model": child._delegate_review[2]}
     from agent.fast_mode import service_tier_word
     reasoning = getattr(child, "reasoning_config", None)
     effort = None
@@ -784,6 +786,23 @@ def _mark_fenced_attempt(entry: dict[str, Any], session_id: Optional[str]) -> No
             release(session_id)
 
 
+def _attach_route_report(child: Any, entry: dict[str, Any], result: dict[str, Any]) -> None:
+    """For reviews a requested model is not a confirmed model until a receipt exists."""
+    route = _route_report(child)
+    if route is not None:
+        entry["route"] = route
+    if not isinstance(getattr(child, "_delegate_review", None), tuple):
+        return
+    receipt = result.get("review_receipt")
+    if entry["status"] != "completed" or not isinstance(receipt, dict):
+        entry["model"] = None
+        return
+    entry["review_receipt"] = receipt
+    entry["model"] = receipt["model"]
+    if route is not None:
+        route.update(provider=receipt["provider"], model=receipt["model"])
+
+
 def _build_result_entry(
     child: Any, result: dict[str, Any], task_index: int, duration: float, schema: _SchemaOutcome,
 ) -> dict[str, Any]:
@@ -861,9 +880,7 @@ def _build_result_entry(
     entry["cost_usd"] = round(entry["_child_cost_usd"], 6)
     entry.update(_check_receipts(child, result))
     entry["cost_status"] = _cost_status if isinstance(_cost_status, str) and _cost_status else "unknown"
-    _route = _route_report(child)
-    if _route is not None:
-        entry["route"] = _route
+    _attach_route_report(child, entry, result)
     _mark_fenced_attempt(entry, getattr(child, "session_id", None))
     if status == "failed":
         entry["error"] = result.get("error", "Subagent did not produce a response.")
@@ -1037,6 +1054,8 @@ class _ChildRun:
         import uuid as _uuid
         self.child_task_id = self.subagent_id or f"subagent-{self.task_index}-{_uuid.uuid4().hex[:8]}"
         self.parent_task_id = getattr(self.parent_agent, "_current_task_id", None)
+        if isinstance(getattr(self.child, "_delegate_review", None), tuple):
+            return  # the ACP exchange owns a fresh directory, not the parent's workspace
         # Seed the child's cwd record from the parent's: same starting directory,
         # but the child's later `cd`s stay in its own record. Per-session container
         # isolation keys containers by task_id; the child must share the PARENT's.
@@ -1170,6 +1189,9 @@ class _ChildRun:
             with child_profile_scope(child), delegated_child_context(
                 str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
             ):
+                if isinstance(getattr(child, "_delegate_review", None), tuple):
+                    from agent.subagents.review import run_review
+                    return run_review(child, user_message, child_timeout)
                 return child.run_conversation(
                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
                 )

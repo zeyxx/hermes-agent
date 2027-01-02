@@ -360,6 +360,27 @@ delegation:
 
 A route's `instructions` go into the system prompt of every subagent on that route, so you write a specialist once (a scout, a test writer, a reviewer) instead of repeating its brief in every task. Its `toolsets` cap is intersected with the parent's tools: a route can take tools away, never add them, and a cap that leaves the subagent no tool refuses the task.
 
+**One-shot ACP reviews (opt-in).** To review supplied text without giving a child tools, explicitly list the option in `delegation.acp_review_routes` and set both lists on that option to `[]`. For example, add this option alongside your usual routes, replacing the example provider and model with their exact IDs:
+
+```yaml
+delegation:
+  backend: model_map
+  acp_review_routes: [review]
+  backends:
+    model_map:
+      options:
+        - name: review
+          description: Review only the text supplied in the goal and context.
+          provider: example-acp
+          model: exact-model-id
+          toolsets: []
+          fallback_providers: []
+```
+
+Select `option: review` explicitly. The child sends the goal and optional text context once, with no parent history, workspace, file access or MCP server. It cannot continue, accept images or use an output schema. An unlisted empty cap still fails. Use a trusted ACP provider that selects a locked `--agent` manifest with no native tools or inherited MCP. The temporary directory and ACP policy do not sandbox the provider executable.
+
+The ACP session must advertise the exact enabled model and confirm it in the `session/set_config_option` reply before any review text is sent. Missing or ambiguous confirmation fails without fallback. A completed response carries `review_receipt`: parent and child session IDs, provider, confirmed model, and SHA-256 digests of the UTF-8 prompt and full answer before any display shortening. This is a record of what the peer acknowledged, not an independent attestation of the remote model.
+
 The model only ever sees the names and descriptions you configured, never raw provider, model or key fields. Each result of a backend-routed task carries `route`: the backend, the option or agent name, and the provider, model, reasoning effort and speed tier the child actually ran on (`fallback_activated: true` when a fallback provider took over). Writing your own: [Delegation Provider Plugins](../../developer-guide/delegation-provider-plugin.md).
 
 **Failures are explicit, never a silent switch.** If the selected backend is missing (plugin not installed or disabled) or reports it cannot run, `delegate_task` returns a tool error naming the backend and the fix, and no subagent starts; it never quietly runs the children on the default route. Within a batch, a task its backend cannot route (an unknown option, a parameter the selected backend does not take, an agent that does not exist, a `service_tier` the route does not offer, an unknown `reasoning_effort`, missing credentials) is refused alone: its result entry has `status: "error"`, the reason, and `route.refused: true`, while the other tasks run. A model route without its own `fallback_providers` uses `delegation.fallback_providers`; `fallback_providers: []` on the route disables fallback for it. An agent route uses that agent's own fallback chain.

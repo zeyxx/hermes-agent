@@ -771,8 +771,14 @@ class _ACPSession:
     def __init__(
         self, client: ACPClient, timeout_seconds: float, *, allow_file_requests: bool = True,
         bridge_tools: list[dict[str, Any]] | None = None,
+        review_cwd: str | None = None, cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self.client = client
+        self._review = review_cwd is not None
+        self.review_config_check: Callable[[dict[str, Any]], None] | None = None
+        self._cancelled = cancelled
+        if self._review and (allow_file_requests or bridge_tools is not None):
+            raise ValueError("An ACP review cannot expose files or a tool bridge.")
         self.allow_file_requests = allow_file_requests
         self.bridge: ParkedMcpServer | None = None
         self.bridge_signature = ""
@@ -793,7 +799,11 @@ class _ACPSession:
         try:
             if self.bridge is not None:
                 client._prepare_bridge_workspace()
-            raw_process = client._spawn()
+            if review_cwd is not None:
+                client._prepare_bridge_workspace(cwd=review_cwd)
+                raw_process = client._spawn(cwd=review_cwd)
+            else:
+                raw_process = client._spawn()
         except BaseException:
             if self.bridge is not None:
                 self.bridge.close()
@@ -823,7 +833,7 @@ class _ACPSession:
                 "initialize", _initialize_params(advertise_file_requests=self.allow_file_requests))
             if isinstance(initialized, dict) and isinstance(initialized.get("agentCapabilities"), dict):
                 self.agent_capabilities = initialized["agentCapabilities"]
-            session_params: dict[str, Any] = {"cwd": client._acp_cwd, "mcpServers": []}
+            session_params: dict[str, Any] = {"cwd": review_cwd or client._acp_cwd, "mcpServers": []}
             if self.bridge is not None:
                 session_params["mcpServers"] = [self.bridge.acp_mcp_server_config()]
                 if client._session_meta:
@@ -872,18 +882,43 @@ class _ACPSession:
         except OSError:
             pass
 
+    def _check_review_frame(self, msg: dict[str, Any], request_id: int, method: str) -> None:
+        """Never enter a permission, tool or file handler during a text-only exchange."""
+        if "method" not in msg:
+            if type(msg.get("id")) is not int or msg["id"] != request_id:
+                raise ValueError("Unexpected ACP review response.")
+            return
+        params = msg.get("params") or {}
+        update = params.get("update") or {}
+        kind = update.get("sessionUpdate")
+        if ("id" in msg or "result" in msg or "error" in msg or msg["method"] != "session/update"
+                or not self.session or params.get("sessionId") != self.session["sessionId"]):
+            raise ValueError("Unexpected ACP review request or update.")
+        if kind == "config_option_update" and self.review_config_check is not None:
+            self.review_config_check(update)
+            return
+        if kind not in {"agent_message_chunk", "agent_thought_chunk", "usage_update",
+                        "available_commands_update", "session_info_update"}:
+            raise ValueError("Unexpected ACP review request or update.")
+        if kind == "agent_message_chunk":
+            content = update.get("content") or {}
+            if method != "session/prompt" or content.get("type") != "text" or not isinstance(content.get("text"), str):
+                raise ValueError("Unexpected ACP review content.")
+
     def request(self, method: str, params: dict[str, Any], *, text_parts: list[str] | None = None,
                 reasoning_parts: list[str] | None = None) -> Any:
         client = self.client
         proc = self.proc
         request_id = next(self._request_ids)
         with self._write_lock:
+            if self._review and (time.monotonic() >= self.deadline or (self._cancelled and self._cancelled())):
+                raise TimeoutError("ACP review stopped before the request.")
             _send_line(proc, self._stdin, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         exit_deadline = None
         while True:
             now = time.monotonic()
             limit = min(self.deadline, exit_deadline or self.deadline)
-            if now >= limit:
+            if now >= limit or (self._cancelled and self._cancelled()):
                 break
             if exit_deadline is None and proc.poll() is not None:
                 # A CLI that replies and exits can be seen dead before the pump queues its
@@ -897,6 +932,8 @@ class _ACPSession:
                 if exit_deadline is not None and not self._stdout_pump.is_alive() and self._inbox.empty():
                     break
                 continue
+            if self._review:
+                self._check_review_frame(msg, request_id, method)
             if self.bridge is not None:
                 handled = client._handle_server_message(
                     msg, process=proc, cwd=client._acp_cwd, text_parts=text_parts,
@@ -1483,11 +1520,11 @@ class ACPClient:
                 self._bridge_turns.remove(turn)
         turn.abort(reason)
 
-    def _prepare_bridge_workspace(self) -> None:
+    def _prepare_bridge_workspace(self, *, cwd: str | None = None) -> None:
         """Create provider-declared bridge files lazily, never overwriting a different file."""
         if not self._bridge_workspace_files:
             return
-        root = Path(self._acp_cwd).resolve()
+        root = Path(cwd or self._acp_cwd).resolve()
         with self._bridge_workspace_lock:
             for rel, content in self._bridge_workspace_files.items():
                 path = _bridge_workspace_relpath(rel)
@@ -1517,7 +1554,7 @@ class ACPClient:
                 except OSError as exc:
                     raise RuntimeError(f"{self.label} could not prepare bridge workspace file {rel}: {exc}") from exc
 
-    def _spawn(self) -> subprocess.Popen[str]:
+    def _spawn(self, *, cwd: str | None = None) -> subprocess.Popen[str]:
         # Fast-fail when the CLI rejects --acp (else the parent waits the full child timeout for stdout that
         # never arrives). ``None`` falls through to the spawn's established start error.
         env = self._process_env()
@@ -1535,7 +1572,7 @@ class ACPClient:
             # pipes stay intact for the ACP wire.
             proc = subprocess.Popen(
                 [self._acp_command] + self._acp_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding='utf-8', errors='replace', bufsize=1, cwd=self._acp_cwd, env=env,
+                text=True, encoding='utf-8', errors='replace', bufsize=1, cwd=cwd or self._acp_cwd, env=env,
                 creationflags=windows_hide_flags(),
             )
         except FileNotFoundError as exc:
